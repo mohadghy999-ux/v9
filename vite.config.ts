@@ -139,6 +139,24 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id: string) {
+            if (id.includes('node_modules/mp4-muxer') || id.includes('node_modules/webm-muxer')) {
+              return 'video_muxers';
+            }
+            if (id.includes('node_modules/lucide-react')) {
+              return 'icons';
+            }
+            if (id.includes('node_modules/motion')) {
+              return 'motion_lib';
+            }
+            return undefined;
+          },
+        },
+      },
+    },
     server: {
       hmr: process.env.DISABLE_HMR === 'true' ? (false as const) : undefined,
       ws: process.env.DISABLE_HMR === 'true' ? (false as const) : undefined,

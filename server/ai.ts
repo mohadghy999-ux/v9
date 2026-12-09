@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type, type Content, type FunctionDeclaration } from '@google/genai';
-import { db, logAudit, logTechnical } from './db.ts';
+import { db, isServerlessRuntime, logAudit, logTechnical } from './db.ts';
 import { createNotification, markStudentAttendance } from './pointsAndAttendance.ts';
 import { getAcademyDateString, hashSecret, normalizePhone } from './security.ts';
 import { evaluateWirdSession, formatPointsSigned, partitionStudentWirds } from './wirdScoring.ts';
@@ -27,7 +27,7 @@ function getAiClient(): GoogleGenAI | null {
     cachedAi = new GoogleGenAI({
       apiKey,
       httpOptions: {
-        timeout: 22_000,
+        timeout: isServerlessRuntime() ? 8_500 : 14_000,
         headers: {
           'User-Agent': 'aistudio-build',
         },
@@ -477,40 +477,42 @@ async function executeSheikhTool(
     }
     switch (toolName) {
       case 'get_platform_snapshot': {
-        const settings = await db.get(
-          `SELECT academy_name, daily_memorization_points, repetition_deduction_points,
-                  absence_deduction_points, student_registration_open, teacher_registration_open,
-                  ai_enabled, ai_allow_points_modification, ai_allow_admin_operations, maintenance_mode
-           FROM platform_settings WHERE id = 1`
-        );
-        const students = await db.all(
-          `SELECT u.id, u.student_code, u.full_name, u.status, u.is_khatem,
-                  g.name as group_name,
-                  COALESCE((SELECT SUM(CASE WHEN COALESCE(pt.wallet_scope, 'both') IN ('both', 'leaderboard_only') THEN pt.amount ELSE 0 END) FROM points_transactions pt WHERE pt.student_id = u.id), 0) as points_balance,
-                  (SELECT status FROM attendance_records ar WHERE ar.student_id = u.id AND ar.attendance_date = ? LIMIT 1) as today_attendance
-           FROM users u
-           LEFT JOIN groups g ON g.id = u.group_id
-           WHERE u.role = 'student'
-           ORDER BY u.id DESC
-           LIMIT 60`,
-          todayAcademy
-        );
-        const teachers = await db.all(
-          `SELECT id, full_name, username, status, specialization
-           FROM users WHERE role = 'teacher' ORDER BY id DESC LIMIT 40`
-        );
-        const groups = await db.all(
-          `SELECT g.id, g.name, t.full_name as teacher_name, g.schedule_days, g.daily_target_pages
-           FROM groups g LEFT JOIN users t ON t.id = g.teacher_id ORDER BY g.id ASC`
-        );
-        const holidays = await db.all('SELECT holiday_date, title FROM official_holidays ORDER BY holiday_date DESC LIMIT 12');
-        const pendingWirds = args.includePendingWirds
-          ? await db.all(
-              `SELECT w.id, w.student_id, u.full_name as student_name, w.wird_type, w.content_title, w.target_date
-               FROM student_wirds w JOIN users u ON u.id = w.student_id
-               WHERE w.status = 'pending' ORDER BY w.target_date ASC LIMIT 40`
-            )
-          : [];
+        const [settings, students, teachers, groups, holidays, pendingWirds] = await Promise.all([
+          db.get(
+            `SELECT academy_name, daily_memorization_points, repetition_deduction_points,
+                    absence_deduction_points, student_registration_open, teacher_registration_open,
+                    ai_enabled, ai_allow_points_modification, ai_allow_admin_operations, maintenance_mode
+             FROM platform_settings WHERE id = 1`
+          ),
+          db.all(
+            `SELECT u.id, u.student_code, u.full_name, u.status, u.is_khatem,
+                    g.name as group_name,
+                    COALESCE((SELECT SUM(CASE WHEN COALESCE(pt.wallet_scope, 'both') IN ('both', 'leaderboard_only') THEN pt.amount ELSE 0 END) FROM points_transactions pt WHERE pt.student_id = u.id), 0) as points_balance,
+                    (SELECT status FROM attendance_records ar WHERE ar.student_id = u.id AND ar.attendance_date = ? LIMIT 1) as today_attendance
+             FROM users u
+             LEFT JOIN groups g ON g.id = u.group_id
+             WHERE u.role = 'student'
+             ORDER BY u.id DESC
+             LIMIT 60`,
+            todayAcademy
+          ),
+          db.all(
+            `SELECT id, full_name, username, status, specialization
+             FROM users WHERE role = 'teacher' ORDER BY id DESC LIMIT 40`
+          ),
+          db.all(
+            `SELECT g.id, g.name, t.full_name as teacher_name, g.schedule_days, g.daily_target_pages
+             FROM groups g LEFT JOIN users t ON t.id = g.teacher_id ORDER BY g.id ASC`
+          ),
+          db.all('SELECT holiday_date, title FROM official_holidays ORDER BY holiday_date DESC LIMIT 12'),
+          args.includePendingWirds
+            ? db.all(
+                `SELECT w.id, w.student_id, u.full_name as student_name, w.wird_type, w.content_title, w.target_date
+                 FROM student_wirds w JOIN users u ON u.id = w.student_id
+                 WHERE w.status = 'pending' ORDER BY w.target_date ASC LIMIT 40`
+              )
+            : Promise.resolve([]),
+        ]);
 
         return {
           result: { todayAcademy, settings, students, teachers, groups, holidays, pendingWirds },
@@ -1565,6 +1567,206 @@ function buildAlternatingContents(
   return normalized;
 }
 
+function normalizeArabicCommand(text: string): string {
+  return String(text || '')
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function tryExecuteDirectAdminCommand(
+  prompt: string,
+  actor: { role: 'sheikh' | 'team'; userId?: number | null; label: string; allowPointsModification?: boolean }
+): Promise<{ reply: string; model: string; actionsExecuted: ExecutedAIAction[] } | null> {
+  const norm = normalizeArabicCommand(prompt);
+  if (!norm || norm.length > 220) return null;
+
+  // 1. Instant Platform Summary
+  if (
+    /^(?:اعرض\s+(?:لي\s+)?)?(?:ملخص|احصائيات|تقرير|حاله)\s+(?:المنصه|اليوم|الطلاب|الحضور)/.test(norm) ||
+    /^(?:ملخص\s+المنصه|احصائيات\s+اليوم)/.test(norm)
+  ) {
+    const todayAcademy = getAcademyDateString();
+    const [studAgg, teachAgg, grpRow, attAgg, pendingWirdsRow, pendingRewardsRow] = await Promise.all([
+      db.get<{ total: number; active: number }>(
+        "SELECT COUNT(*) as total, SUM(CASE WHEN status='active' THEN 1 ELSE 0 END) as active FROM users WHERE role = 'student'"
+      ),
+      db.get<{ total: number; pending: number }>(
+        "SELECT COUNT(*) as total, SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) as pending FROM users WHERE role = 'teacher'"
+      ),
+      db.get<{ c: number }>('SELECT COUNT(*) as c FROM groups'),
+      db.get<{ present: number; absent: number; excused: number }>(
+        `SELECT
+           SUM(CASE WHEN status='present' THEN 1 ELSE 0 END) as present,
+           SUM(CASE WHEN status='absent' THEN 1 ELSE 0 END) as absent,
+           SUM(CASE WHEN status='excused' THEN 1 ELSE 0 END) as excused
+         FROM attendance_records WHERE attendance_date = ?`,
+        todayAcademy
+      ),
+      db.get<{ c: number }>("SELECT COUNT(*) as c FROM student_wirds WHERE status = 'pending'"),
+      db.get<{ c: number }>("SELECT COUNT(*) as c FROM reward_requests WHERE status = 'pending'"),
+    ]);
+
+    const totalStudents = Number(studAgg?.total || 0);
+    const activeStudents = Number(studAgg?.active || 0);
+    const totalTeachers = Number(teachAgg?.total || 0);
+    const pendingTeachers = Number(teachAgg?.pending || 0);
+    const groupsCount = Number(grpRow?.c || 0);
+    const presentCount = Number(attAgg?.present || 0);
+    const absentCount = Number(attAgg?.absent || 0);
+    const excusedCount = Number(attAgg?.excused || 0);
+    const pendingWirds = Number(pendingWirdsRow?.c || 0);
+    const pendingRewards = Number(pendingRewardsRow?.c || 0);
+
+    const reply = [
+      `ملخص المنصة لليوم الدراسي (${todayAcademy}):`,
+      `• الطلاب: ${activeStudents} نشط من إجمالي ${totalStudents} طالب في ${groupsCount} حلقات.`,
+      `• المعلمون: ${totalTeachers} معلم (${pendingTeachers} بانتظار الاعتماد).`,
+      `• الحضور اليوم: ${presentCount} حاضر، ${absentCount} غائب، ${excusedCount} بعذر.`,
+      `• المعلق حالياً: ${pendingWirds} ورد تسميع، و${pendingRewards} طلب مكافأة.`,
+    ].join('\n');
+
+    return {
+      reply,
+      model: 'direct-instant-command',
+      actionsExecuted: [
+        {
+          tool: 'get_platform_snapshot',
+          label: 'قراءة حالة المنصة',
+          ok: true,
+          summary: 'تم عرض ملخص المنصة والطلاب والحضور فوراً',
+        },
+      ],
+    };
+  }
+
+  // 2. Approve all pending teachers immediately
+  if (/(?:اعتمد|وافق\s+علي|فعل)\s+(?:كل|جميع)\s+المعلمين(?:\s+المعلقين)?/.test(norm)) {
+    const execRes = await executeSheikhTool('update_teacher', { teacherIdentifier: 'all_pending' }, actor);
+    const count = Number(execRes.result.approvedCount || 0);
+    const reply =
+      count > 0
+        ? `تم تنفيذ أمركم فوراً: تم اعتماد وتفعيل (${count}) معلم معلق بنجاح.`
+        : 'لا يوجد معلمون معلقون بانتظار الاعتماد حالياً؛ جميع المعلمين معتمدون بالفعل.';
+    return {
+      reply,
+      model: 'direct-instant-command',
+      actionsExecuted: [execRes.actionLog],
+    };
+  }
+
+  // 3. Open/Close Student or Teacher Registration immediately
+  const regMatch = /^(افتح|شغل|فعل|اقفل|اغلق|اوقف|عطل)\s+(?:تسجيل|قبول)\s+(الطلاب|المعلمين)(?:\s+الان)?$/.exec(norm);
+  if (regMatch) {
+    const open = ['افتح', 'شغل', 'فعل'].includes(regMatch[1]);
+    const isStudents = regMatch[2] === 'الطلاب';
+    const args = isStudents
+      ? { student_registration_open: open }
+      : { teacher_registration_open: open };
+    const execRes = await executeSheikhTool('update_platform_settings', args, actor);
+    const reply = isStudents
+      ? open
+        ? 'تم فتح تسجيل الطلاب الجدد في المنصة فوراً.'
+        : 'تم إغلاق تسجيل الطلاب الجدد مؤقتاً.'
+      : open
+      ? 'تم فتح تسجيل المعلمين الجدد في المنصة فوراً.'
+      : 'تم إغلاق تسجيل المعلمين الجدد مؤقتاً.';
+    return {
+      reply,
+      model: 'direct-instant-command',
+      actionsExecuted: [execRes.actionLog],
+    };
+  }
+
+  // 4. Lock / Unlock maintenance mode immediately
+  if (/^(?:اقفل|اغلق|فعل\s+وضع\s+الصيانه|فعل\s+الصيانه)\s+(?:المنصه|الموقع)?(?:\s+للتحديثات|\s+للصيانه)?(?:\s+الان)?$/.test(norm)) {
+    const execRes = await executeSheikhTool('update_platform_settings', { maintenance_mode: true }, actor);
+    return {
+      reply: 'تم تفعيل وضع الصيانة وإغلاق المنصة للتحديثات فوراً.',
+      model: 'direct-instant-command',
+      actionsExecuted: [execRes.actionLog],
+    };
+  }
+  if (/^(?:افتح|الغي\s+قفل|فك\s+قفل|عطل\s+الصيانه)\s+(?:المنصه|الموقع)(?:\s+من\s+الصيانه)?(?:\s+الان)?$/.test(norm)) {
+    const execRes = await executeSheikhTool('update_platform_settings', { maintenance_mode: false }, actor);
+    return {
+      reply: 'تم فتح المنصة وإلغاء وضع الصيانة بنجاح.',
+      model: 'direct-instant-command',
+      actionsExecuted: [execRes.actionLog],
+    };
+  }
+
+  // 5. Instant adjust student points: "اضف 15 نقطة للطالب أحمد" / "اخصم 10 نقاط من يوسف"
+  const ptsMatch =
+    /^(اضف|أضف|زود|اعطي|اعط|امنح|مكافاه|خصم|اخصم)\s+(\d{1,4})\s+(?:نقطه|نقاط)\s+(?:للطالب|ل|من|على|علي)\s+(.+)$/.exec(
+      norm
+    );
+  if (ptsMatch) {
+    const verb = ptsMatch[1];
+    const num = Number(ptsMatch[2]);
+    const rawTarget = ptsMatch[3].replace(/^(?:الطالب\s+)/, '').trim();
+    const isDeduct = verb === 'خصم' || verb === 'اخصم';
+    const amount = isDeduct ? -Math.abs(num) : Math.abs(num);
+    if (num > 0 && rawTarget.length >= 2) {
+      const student = await resolveStudent(rawTarget);
+      if (student) {
+        const execRes = await executeSheikhTool(
+          'adjust_student_points',
+          {
+            studentIdentifier: String(student.id),
+            amount,
+            reason: isDeduct ? 'خصم سريع بأمر الشيخ' : 'مكافأة سريعة بأمر الشيخ',
+            category: isDeduct ? 'admin_adjustment' : 'reward',
+          },
+          actor
+        );
+        return {
+          reply: execRes.actionLog.ok
+            ? `تم التنفيذ فوراً: ${amount > 0 ? `إضافة ${amount}` : `خصم ${Math.abs(amount)}`} نقطة للطالب ${student.full_name}.`
+            : execRes.actionLog.summary,
+          model: 'direct-instant-command',
+          actionsExecuted: [execRes.actionLog],
+        };
+      }
+    }
+  }
+
+  // 6. Instant attendance marking: "سجل الطالب أحمد حاضر" / "حضر الطالب يوسف" / "غيب الطالب عمر"
+  const attMatch1 =
+    /^(?:سجل|اجعل|حول)\s+(?:الطالب\s+)?(.+?)\s+(حاضر|غائب|بعذر)(?:\s+اليوم)?$/.exec(norm);
+  const attMatch2 = /^(حضر|حضّر|غيب|غيّب)\s+(?:الطالب\s+)?(.+?)(?:\s+اليوم)?$/.exec(norm);
+  if (attMatch1 || attMatch2) {
+    const rawName = (attMatch1 ? attMatch1[1] : attMatch2![2]).trim();
+    const rawStatus = attMatch1 ? attMatch1[2] : attMatch2![1].includes('حضر') ? 'حاضر' : 'غائب';
+    const status = rawStatus === 'حاضر' ? 'present' : rawStatus === 'غائب' ? 'absent' : 'excused';
+    if (rawName.length >= 2) {
+      const student = await resolveStudent(rawName);
+      if (student) {
+        const execRes = await executeSheikhTool(
+          'mark_student_attendance',
+          { studentIdentifier: String(student.id), status },
+          actor
+        );
+        const statusAr = status === 'present' ? 'حاضر' : status === 'absent' ? 'غائب (-20 نقطة)' : 'بعذر';
+        return {
+          reply: execRes.actionLog.ok
+            ? `تم تسجيل حضور الطالب ${student.full_name} كـ (${statusAr}) فوراً.`
+            : execRes.actionLog.summary,
+          model: 'direct-instant-command',
+          actionsExecuted: [execRes.actionLog],
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
 export async function askQuranAssistant(params: {
   prompt: string;
   userRole: 'student' | 'teacher' | 'sheikh' | 'team';
@@ -1633,15 +1835,35 @@ export async function askQuranAssistant(params: {
     }
   }
 
-  const ai = getAiClient();
-  if (!ai) {
-    throw new Error('خدمة الذكاء الاصطناعي غير متصلة بمفتاح API على الخادم حالياً.');
-  }
-
   const canExecuteSheikhCommands =
     params.userRole === 'sheikh' || (params.userRole === 'team' && Boolean(settings.ai_allow_admin_operations));
   const allowPointsModification =
     params.userRole === 'sheikh' || Boolean(settings.ai_allow_points_modification);
+
+  if (!params.image?.base64 && canExecuteSheikhCommands) {
+    const directAdmin = await tryExecuteDirectAdminCommand(params.prompt, {
+      role: params.userRole === 'team' ? 'team' : 'sheikh',
+      userId: params.userId,
+      label: params.userLabel,
+      allowPointsModification,
+    });
+    if (directAdmin) {
+      void logAudit({
+        actorType: 'ai',
+        actorId: params.userId ?? null,
+        actorLabel: params.userLabel,
+        action: 'ai_command_executed',
+        targetType: params.userRole,
+        details: `${params.prompt.slice(0, 120)} | تنفيذ فوري`,
+      }).catch(() => undefined);
+      return { ...directAdmin, recitation: null };
+    }
+  }
+
+  const ai = getAiClient();
+  if (!ai) {
+    throw new Error('خدمة الذكاء الاصطناعي غير متصلة بمفتاح API على الخادم حالياً.');
+  }
 
   const todayAcademy = getAcademyDateString();
   const imageInstruction = params.image?.base64
@@ -1674,13 +1896,15 @@ export async function askQuranAssistant(params: {
         .filter(Boolean)
         .join('\n');
 
-  const candidateModels = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
+  const candidateModels = params.image?.base64
+    ? (['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const)
+    : (['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const);
   const startedAt = Date.now();
   let lastErr: unknown = null;
 
   for (let idx = 0; idx < candidateModels.length; idx++) {
     const modelName = candidateModels[idx];
-    if (idx > 0 && Date.now() - startedAt > 12_000) {
+    if (idx > 0 && Date.now() - startedAt > 7_500) {
       break;
     }
     const contents = buildAlternatingContents(params.history, params.prompt, params.image);
@@ -1693,7 +1917,7 @@ export async function askQuranAssistant(params: {
         ? [{ functionDeclarations: SHEIKH_TOOL_DECLARATIONS }]
         : [{ functionDeclarations: [PLAY_QURAN_RECITATION_TOOL] }];
 
-      for (let step = 0; step < 4; step++) {
+      for (let step = 0; step < 3; step++) {
         const response = await ai.models.generateContent({
           model: modelName,
           contents,
@@ -1713,10 +1937,14 @@ export async function askQuranAssistant(params: {
           contents.push(candidateContent);
           const functionResponseParts = [];
           let onlyRecitationCalled = true;
+          let hasInspectionTool = false;
 
           for (const call of calls) {
             const toolName = call.name || '';
             const toolArgs = (call.args || {}) as Record<string, unknown>;
+            if (toolName === 'get_platform_snapshot') {
+              hasInspectionTool = true;
+            }
 
             if (toolName === 'play_quran_recitation') {
               try {
@@ -1818,6 +2046,12 @@ export async function askQuranAssistant(params: {
             break;
           }
 
+          // Immediate execution confirmation without waiting for an extra LLM summary round-trip
+          if (!hasInspectionTool && actionsExecuted.length > 0 && actionsExecuted.every((a) => a.ok)) {
+            reply = `تم التنفيذ فوراً: ${actionsExecuted.map((a) => a.summary).join('، ')}.`;
+            break;
+          }
+
           contents.push({ role: 'user', parts: functionResponseParts });
           continue;
         }
@@ -1833,7 +2067,7 @@ export async function askQuranAssistant(params: {
             : 'لم يتم استلام نص من المساعد الذكي.';
       }
 
-      await logAudit({
+      void logAudit({
         actorType: 'ai',
         actorId: params.userId ?? null,
         actorLabel: params.userLabel,
@@ -1842,7 +2076,7 @@ export async function askQuranAssistant(params: {
         details: `${params.prompt.slice(0, 120)}${
           actionsExecuted.length > 0 ? ` | إجراءات: ${actionsExecuted.map((a) => a.tool).join(',')}` : ''
         }`,
-      });
+      }).catch(() => undefined);
 
       return { reply, model: modelName, actionsExecuted, recitation: recitationPayload };
     } catch (err) {
@@ -1871,8 +2105,10 @@ export type TourSceneKey =
   | 'teachers_groups'
   | 'attendance_cron'
   | 'points_rewards'
+  | 'quran_recitation_49'
   | 'ai_voice_control'
   | 'student_portal'
+  | 'leaderboard_telegram'
   | 'community_support_team';
 
 export type TourFocusRole = 'all' | 'sheikh_teacher' | 'student' | 'team';
@@ -1913,8 +2149,10 @@ const VALID_SCENE_KEYS: TourSceneKey[] = [
   'teachers_groups',
   'attendance_cron',
   'points_rewards',
+  'quran_recitation_49',
   'ai_voice_control',
   'student_portal',
+  'leaderboard_telegram',
   'community_support_team',
 ];
 
@@ -1926,8 +2164,10 @@ const SIDEBAR_LABELS: Record<TourSceneKey, string> = {
   teachers_groups: 'إدارة المعلمين',
   attendance_cron: 'الحضور والغياب',
   points_rewards: 'النقاط والمكافآت',
+  quran_recitation_49: 'تلاوة 49 قارئاً',
   ai_voice_control: 'المساعد الذكي',
   student_portal: 'لوحة الطالب',
+  leaderboard_telegram: 'لوحة الشرف وتليجرام',
   community_support_team: 'الدعم والأمان والفريق',
 };
 
@@ -1958,7 +2198,7 @@ const CANONICAL_BUTTON_STEPS: Record<TourSceneKey, TourButtonStep[]> = {
     {
       targetId: 'top_tour',
       buttonLabel: 'زر «فيديو شرح المنصة»',
-      explanation: 'زر أزرق ثابت في أعلى المنصة يفتح هذا الدليل التفاعلي بالذكاء الاصطناعي لتصفح شرح كل زر في أي وقت.',
+      explanation: 'زر أزرق ثابت في أعلى المنصة يفتح هذا الدليل التفاعلي بالذكاء الاصطناعي لتصفح شرح كل زر وميزة في أي وقت.',
     },
     {
       targetId: 'top_notif',
@@ -2086,33 +2326,55 @@ const CANONICAL_BUTTON_STEPS: Record<TourSceneKey, TourButtonStep[]> = {
       explanation: 'لإزالة أي جائزة انتهت كميتها أو لم تعد متاحة في المتجر من قائمة المكافآت الظاهرة للطلاب.',
     },
   ],
+  quran_recitation_49: [
+    {
+      targetId: 'btn_reciter_select',
+      buttonLabel: 'مكتبة 49 قارئاً (ياسر الدوسري · ناصر القطامي · العفاسي · الحصري)',
+      explanation: 'اطلب أي سورة أو آية بصوت قارئك المفضل من بين 49 شيخاً من مشاهير القراء وتنطلق التلاوة فوراً بنفس الصوت المطلوب.',
+    },
+    {
+      targetId: 'btn_pause_mode',
+      buttonLabel: 'أوضاع الترديد والفواصل (متصل · ثوانٍ محددة · حسب طول الآية)',
+      explanation: 'تعمل التلاوة متصلة بدون تقطيع افتراضياً، ويمكنك طلب مهلة ثوانٍ محددة أو وقتاً تلقائياً يناسب طول كل آية ليرددها الطالب.',
+    },
+    {
+      targetId: 'btn_ayah_track',
+      buttonLabel: 'شريط الآيات والتحميل المسبق بدون انقطاع',
+      explanation: 'يعرض الآية القرآنية بالتشكيل الكامل مع تحميل مسبق للآيات التالية لتنتقل التلاوة بانسيابية تامة دون تأخير.',
+    },
+    {
+      targetId: 'btn_skip_pause',
+      buttonLabel: 'زر «تخطي فترة الترديد والانتقال للآية التالية»',
+      explanation: 'عند تفعيل الترديد بعد الآيات، يتيح هذا الزر للطالب أو الشيخ تخطي وقت الانتظار والانتقال فوراً للآية التالية.',
+    },
+  ],
   ai_voice_control: [
     {
       targetId: 'btn_ai_mic',
-      buttonLabel: 'زر «الميكروفون» (الإدخال الصوتي العربي)',
-      explanation: 'اضغط وتحدث بالعربية بصوتك مباشرة؛ يقوم النموذج بتفريغ كلامك نصياً وتنفيذه كسؤال تجويد أو أمر إداري للشيخ.',
+      buttonLabel: 'أزرار «تحدث صوتياً» و«تصوير / إرفاق صورة مصحف»',
+      explanation: 'اضغط للتحدث بالعربية صوتياً أو صوّر صفحة المصحف أو لقطة شاشة بالكاميرا ليفحصها الذكاء الاصطناعي ويجيبك فوراً.',
     },
     {
       targetId: 'btn_ai_send_quick',
-      buttonLabel: 'زر «إرسال» وأزرار «الأوامر السريعة الجاهزة»',
-      explanation: 'اختصر الوقت بضغط أوامر جاهزة مثل عرض ملخص اليوم أو تعديل نقاط أو تحضير طالب، فينفذ الذكاء الاصطناعي الأداة فعلياً.',
+      buttonLabel: 'التنفيذ الفوري لحظة الإرسال وأزرار «الأوامر السريعة»',
+      explanation: 'بمجرد الضغط على إرسال تُنفذ الأوامر الإدارية والتلاوات والنقاط والحضور في لحظتها مباشرة عبر المسار السريع الفوري.',
     },
     {
       targetId: 'btn_ai_speak_mute',
-      buttonLabel: 'زرا «سماع الرد صوتياً» و«إيقاف القراءة»',
-      explanation: 'يحول رد المساعد الذكي إلى صوت عربي طبيعي مسموع، ويمكنك كتمه أو إعادة سماعه في أي وقت.',
+      buttonLabel: 'زرا «الرد الصوتي التلقائي» و«استماع / إيقاف القراءة»',
+      explanation: 'يحول رد المساعد الذكي إلى صوت عربي طبيعي مسموع، ويمكنك تشغيله تلقائياً أو كتمه في أي وقت بنقرة واحدة.',
     },
     {
       targetId: 'btn_ai_rules_save',
-      buttonLabel: 'مفاتيح «تفعيل المساعد» وقواعده وزر «حفظ»',
-      explanation: 'من إدارة المساعد الذكي يتحكم الشيخ والفريق في تشغيل المساعد وتعديل تعليماته العامة وصلاحيات تنفيذ الأوامر.',
+      buttonLabel: 'مفاتيح «صلاحيات المساعد» و«مراقبة محادثات الطلاب مع AI»',
+      explanation: 'يتحكم الشيخ وفريق العمل في تفعيل المساعد وقواعده وصلاحيات التعديل، مع متابعة حية لكل أسئلة الطلاب وصورهم وردود AI.',
     },
   ],
   student_portal: [
     {
       targetId: 'btn_std_tabs',
       buttonLabel: 'شريط تبويبات الطالب السريعة',
-      explanation: 'يتنقل الطالب بين لوحة الطالب، الماضي واللوح، النقاط والحضور، المكافآت، جروب المنصة، الدعم الفني، الإشعارات، وحسابي.',
+      explanation: 'يتنقل الطالب بين لوحة الطالب، الماضي واللوح، النقاط والحضور، المكافآت، لوحة الشرف، جروب المنصة، الدعم، وحسابي.',
     },
     {
       targetId: 'btn_std_redeem',
@@ -2128,6 +2390,28 @@ const CANONICAL_BUTTON_STEPS: Record<TourSceneKey, TourButtonStep[]> = {
       targetId: 'btn_std_add_remove',
       buttonLabel: 'أزرار «إضافة حساب طالب آخر» و«إزالة»',
       explanation: 'تتيح ربط حساب طالب جديد بنفس الجهاز (بحد أقصى 3 حسابات) أو إزالة حساب مرتبط بنقرة واحدة.',
+    },
+  ],
+  leaderboard_telegram: [
+    {
+      targetId: 'btn_leaderboard_rank',
+      buttonLabel: 'لوحة الشرف والترتيب التفاعلية للطلاب والحلقات',
+      explanation: 'تعرض مراكز الطلاب الأعلى في النقاط والالتزام والتسميع لتحفيز التنافس الإيجابي داخل كل حلقة وعلى مستوى المنصة.',
+    },
+    {
+      targetId: 'btn_tg_personal_link',
+      buttonLabel: 'زر «ربط تليجرام الشخصي لولي الأمر والطالب»',
+      explanation: 'رابط مباشر للبوت الشخصي يرسل لولي الأمر والطالب تنبيهات الحضور والغياب والدرجات وتقارير التسميع أولاً بأول.',
+    },
+    {
+      targetId: 'btn_tg_group_join',
+      buttonLabel: 'زر «الانضمام لجروب/قناة تليجرام الرسمية للمنصة»',
+      explanation: 'ينقل المستخدمين بنقرة واحدة إلى قناة أو جروب المنصة على تليجرام لمتابعة الإعلانات والمسابقات والتكريمات.',
+    },
+    {
+      targetId: 'btn_tg_send_report',
+      buttonLabel: 'أزرار «إرسال تقرير فوري» والتقرير الأسبوعي التلقائي',
+      explanation: 'ترسل ملخص أداء الأسبوع أو اليوم كاملاً إلى تليجرام أولياء الأمور والقناة الرسمية أسبوعياً أو فوراً بضغطة زر.',
     },
   ],
   community_support_team: [
@@ -2172,8 +2456,8 @@ function buildCuratedPlatformTourScript(
       ],
       buttonSteps: CANONICAL_BUTTON_STEPS.intro_auth,
       narration:
-        'أهلاً بكم في جولة نموذج الذكاء الاصطناعي داخل منصة الشيخ عمارة السعدني رحمه الله. نبدأ من بوابة الدخول: في الأعلى أربعة أزرار للتبويب بين الطالب والمعلم والشيخ وفريق العمل. بعد كتابة بياناتك وتجربة أيقونة العين لإظهار كلمة المرور، تضغط زر دخول أو زر إنشاء حساب جديد، كما تجد بالأسفل أزرار الدخول السريع لثلاثة حسابات طلاب وزر تثبيت التطبيق وزر فيديو الشرح.',
-      durationHintSec: 22,
+        'أهلاً بكم في جولة الدليل الشامل داخل منصة الشيخ عمارة السعدني رحمه الله. نبدأ من بوابة الدخول: في الأعلى أربعة أزرار للتبويب بين الطالب والمعلم والشيخ وفريق العمل. بعد كتابة بياناتك وتجربة أيقونة العين لإظهار كلمة المرور، تضغط زر دخول أو زر إنشاء حساب جديد، كما تجد بالأسفل أزرار الدخول السريع لثلاثة حسابات طلاب وزر تثبيت التطبيق PWA.',
+      durationHintSec: 21,
     },
     {
       id: 'scene_2_topbar_overview',
@@ -2189,7 +2473,7 @@ function buildCuratedPlatformTourScript(
       buttonSteps: CANONICAL_BUTTON_STEPS.topbar_overview,
       narration:
         'بعد الدخول ننتقل إلى الشريط العلوي للوحة القيادة: أول زر هو فيديو شرح المنصة لفتح هذا الدليل، وبجانبه زر جرس الإشعارات لإرسال تنبيه فوري للطلاب أو الحلقات. ثم زر تحديث لجلب أحدث الإحصائيات، وأخيراً زر إضافة حساب لفتح حساب آخر بسهولة وزر خروج لإنهاء الجلسة بأمان.',
-      durationHintSec: 20,
+      durationHintSec: 19,
     },
     {
       id: 'scene_3_students_bar',
@@ -2205,7 +2489,7 @@ function buildCuratedPlatformTourScript(
       buttonSteps: CANONICAL_BUTTON_STEPS.students_bar,
       narration:
         'نضغط من القائمة الجانبية على إدارة الطلاب: من الأعلى نملأ نموذج إضافة طالب جديد ونحدد هل هو خاتم للقرآن وحلقته ثم نضغط إنشاء وتفعيل فوراً. وعلى شريط كل طالب نجد زر تقييم الماضي واللوح، وبجانبه ثلاثة أزرار سريعة للحضور: حاضر، وغائب الذي يخصم عشرين نقطة، وبعذر الذي يستردها تلقائياً، إضافة لأزرار الإيقاف والحذف.',
-      durationHintSec: 22,
+      durationHintSec: 21,
     },
     {
       id: 'scene_4_wirds_grading',
@@ -2221,7 +2505,7 @@ function buildCuratedPlatformTourScript(
       buttonSteps: CANONICAL_BUTTON_STEPS.wirds_grading,
       narration:
         'عند فتح بطاقة التسميع للطالب نرى زر تبديل حالة خاتم أو غير خاتم ليُخفي اللوح الجديد تلقائياً عن الخاتم. بعدها نستخدم أزرار إضافة ماضي وإضافة لوح جديد ثم حفظ وإرسال. وعند سماع التلاوة نضغط مباشرة على أزرار الدرجات من عشرة إلى سبعة، أو نضغط زر إعادة ليرحّل المقرر تلقائياً ليوم الغد، مع خانة كتابة حفظ الغد وزر الحذف.',
-      durationHintSec: 23,
+      durationHintSec: 22,
     },
     {
       id: 'scene_5_teachers_groups',
@@ -2237,7 +2521,7 @@ function buildCuratedPlatformTourScript(
       buttonSteps: CANONICAL_BUTTON_STEPS.teachers_groups,
       narration:
         'نقلب الآن إلى إدارة المعلمين والحلقات: يضغط الشيخ على زر اعتماد وتفعيل لقبول المعلمين الجدد، ثم في تبويب الحلقات نضغط إنشاء حلقة جديدة لتحديد اسمها ومعلمها وأيامها، كما تتيح أزرار التسميع المخصص والواجب متابعة إضافية. وفي تبويب إدارة التسجيل نجد مفاتيح فتح أو إغلاق تسجيل الطلاب والمعلمين وزر حفظ.',
-      durationHintSec: 21,
+      durationHintSec: 20,
     },
     {
       id: 'scene_6_attendance_cron',
@@ -2253,7 +2537,7 @@ function buildCuratedPlatformTourScript(
       buttonSteps: CANONICAL_BUTTON_STEPS.attendance_cron,
       narration:
         'في تبويب الحضور والغياب تتجدد صفحة اليوم الدراسي تلقائياً الساعة الثالثة صباحاً بتوقيت القاهرة. نختار الطالب والتاريخ والحالة ثم نضغط زر اعتماد الحالة. وبالأسفل نستخدم نموذج إضافة عطلة رسمية حتى لا يُحتسب غياب في الإجازات، ويظهر دفتر خصومات الغياب لتتبع كل خصم وكل معاملة استرداد عكسية.',
-      durationHintSec: 21,
+      durationHintSec: 20,
     },
     {
       id: 'scene_7_points_rewards',
@@ -2269,29 +2553,45 @@ function buildCuratedPlatformTourScript(
       buttonSteps: CANONICAL_BUTTON_STEPS.points_rewards,
       narration:
         'ننتقل لتبويب إدارة النقاط والمكافآت: نحدد الطالب ونوع المعاملة سواء مكافأة أو خصم تكرار خمس نقاط أو تعديل إداري ثم نضغط تسجيل المعاملة. وفي تبويب الجوائز نضيف مكافأة جديدة بصورة ونحدد تكلفتها بالنقاط، وعندما يطلب الطالب جائزة نضغط زر اعتماد لخصم نقاطه أو رفض لإلغاء الطلب، مع توفر زر حذف الجائزة.',
-      durationHintSec: 22,
-    },
-    {
-      id: 'scene_8_ai_voice_control',
-      sceneKey: 'ai_voice_control',
-      sidebarLabel: SIDEBAR_LABELS.ai_voice_control,
-      title: 'المساعد الصوتي الذكي وأزرار التحكم بالقواعد',
-      badge: 'المساعد الذكي',
-      summaryPoints: [
-        'زر الميكروفون للتحدث بالعربية وتفريغ الصوت فوراً',
-        'أزرار الإرسال والأوامر السريعة التنفيذية للشيخ',
-        'تشغيل الرد صوتياً ومفاتيح إدارة وقواعد المساعد',
-      ],
-      buttonSteps: CANONICAL_BUTTON_STEPS.ai_voice_control,
-      narration:
-        'في قسم المساعد الذكي نضغط زر الميكروفون للتحدث بالعربية مباشرة، أو نختار من أزرار الأوامر السريعة الجاهزة ثم نضغط إرسال فينفذ المساعد أوامر الشيخ فعلياً على المنصة. كما يتيح زر سماع الرد صوتياً الاستماع للإجابة بصوت عربي واضح، ومن الإعدادات نضبط مفاتيح تفعيل المساعد وقواعده ثم نضغط حفظ.',
       durationHintSec: 21,
     },
     {
-      id: 'scene_9_student_portal',
+      id: 'scene_8_quran_recitation_49',
+      sceneKey: 'quran_recitation_49',
+      sidebarLabel: SIDEBAR_LABELS.quran_recitation_49,
+      title: 'مشغل التلاوة القرآنية لـ 49 قارئاً وأوضاع الترديد',
+      badge: '49 قارئاً',
+      summaryPoints: [
+        '49 شيخاً وقارئاً منهم ياسر الدوسري وناصر القطامي والحصري',
+        'تلاوة متصلة بدون تقطيع أو بمهلة ثوانٍ أو وقت يناسب طول الآية للترديد',
+        'عرض الآية بالتشكيل مع التحميل المسبق وزر تخطي الفاصل',
+      ],
+      buttonSteps: CANONICAL_BUTTON_STEPS.quran_recitation_49,
+      narration:
+        'نصل الآن لميزة التلاوة القرآنية المتكاملة بصوت تسعة وأربعين قارئاً، في مقدمتهم الشيخ ياسر الدوسري والشيخ ناصر القطامي والعفاسي والحصري. عند طلب أي سورة أو آية تنطلق التلاوة فوراً ومتصلة دون انقطاع بين الآيات؛ وإذا طلبت ترك ثوانٍ محددة أو مهلة تناسب طول كل آية للترديد، يتوقف المشغل ليردد الطالب مع توفر زر تخطي الفاصل للانتقال الفوري.',
+      durationHintSec: 23,
+    },
+    {
+      id: 'scene_9_ai_voice_control',
+      sceneKey: 'ai_voice_control',
+      sidebarLabel: SIDEBAR_LABELS.ai_voice_control,
+      title: 'المساعد الذكي الفوري بالصوت والكاميرا ومراقبة الطلاب',
+      badge: 'تنفيذ فوري AI',
+      summaryPoints: [
+        'التحدث صوتياً بالعربية أو تصوير وإرفاق صفحة المصحف بالكاميرا',
+        'التنفيذ الفوري للأوامر الإدارية والتلاوات لحظة الضغط على إرسال',
+        'قواعد التحكم بالمساعد ومتابعة محادثات الطلاب وصورهم حياً',
+      ],
+      buttonSteps: CANONICAL_BUTTON_STEPS.ai_voice_control,
+      narration:
+        'في قسم المساعد الذكي يمكنك التحدث بالميكروفون أو الضغط على زر تصوير وإرفاق صورة لفحص صفحات المصحف أو لقطات الشاشة. وبمجرد الضغط على إرسال، يعمل التنفيذ الفوري للأوامر السريعة والتلاوات والنقاط والحضور في لحظتها. كما يتحكم الشيخ في تفعيل الرد الصوتي وقواعد المساعد ويتابع محادثات الطلاب مع الذكاء الاصطناعي أولاً بأول.',
+      durationHintSec: 22,
+    },
+    {
+      id: 'scene_10_student_portal',
       sceneKey: 'student_portal',
       sidebarLabel: SIDEBAR_LABELS.student_portal,
-      title: 'جولة في لوحة الطالب وتبديل حتى 3 حسابات على الجهاز',
+      title: 'لوحة الطالب الكاملة وتبديل حتى 3 حسابات على الجهاز',
       badge: 'بوابة الطالب',
       summaryPoints: [
         'تبويبات الماضي واللوح والنقاط والحضور والإشعارات وحسابي',
@@ -2301,10 +2601,26 @@ function buildCuratedPlatformTourScript(
       buttonSteps: CANONICAL_BUTTON_STEPS.student_portal,
       narration:
         'والآن نقلب داخل واجهة الطالب: يرى الطالب في الأعلى وفي القائمة أزرار لوحة الطالب والماضي واللوح والنقاط والحضور والإشعارات وحسابي. وفي صفحة المكافآت يضغط زر طلب الجائزة الآن عند اكتمال نقاطه. كما يوجد زر تبديل الحساب لفتح نافذة التنقل السريع بين حتى ثلاثة إخوة على نفس الهاتف بأزرار إضافة حساب وإزالة.',
+      durationHintSec: 21,
+    },
+    {
+      id: 'scene_11_leaderboard_telegram',
+      sceneKey: 'leaderboard_telegram',
+      sidebarLabel: SIDEBAR_LABELS.leaderboard_telegram,
+      title: 'لوحة الشرف والترتيب وبوت تليجرام والتقارير الأسبوعية',
+      badge: 'الشرف وتليجرام',
+      summaryPoints: [
+        'لوحة الشرف والترتيب التفاعلية للطلاب المتفوقين والحلقات',
+        'ربط بوت تليجرام الشخصي لولي الأمر والطالب والانضمام للجروب',
+        'إرسال التقارير الفورية والأسبوعية التلقائية عبر تليجرام',
+      ],
+      buttonSteps: CANONICAL_BUTTON_STEPS.leaderboard_telegram,
+      narration:
+        'وفي لوحة الشرف والربط مع تليجرام يظهر ترتيب الطلاب المتفوقين بالنقاط والتسميع لتشجيع المنافسة الشريفة. كما يجد الطالب وولي الأمر زر ربط تليجرام الشخصي لتلقي تنبيهات الحضور والدرجات، وزر الانضمام لجروب المنصة الرسمي على تليجرام، إضافة لأزرار إرسال التقرير الفوري والتقارير الأسبوعية التلقائية لأولياء الأمور.',
       durationHintSec: 22,
     },
     {
-      id: 'scene_10_community_support_team',
+      id: 'scene_12_community_support_team',
       sceneKey: 'community_support_team',
       sidebarLabel: SIDEBAR_LABELS.community_support_team,
       title: 'جروب المنصة والدعم الفني والأمان وأزرار فريق التطوير',
@@ -2317,7 +2633,7 @@ function buildCuratedPlatformTourScript(
       buttonSteps: CANONICAL_BUTTON_STEPS.community_support_team,
       narration:
         'في المحطة الأخيرة نستعرض زر جروب المنصة للدردشة الجماعية وزر تواصل مع دعم المنصة لرفع المشكلات بالصور. ومن إعدادات الأمان ينفرد الشيخ بزر تدوير أو تعطيل رمز فريق العمل. وأخيراً يملك فريق التطوير أزرار معاينة حساب الطالب، وفحص قاعدة البيانات السحابية، وسجل التدقيق، وزر قفل المنصة للتحديثات عند الصيانة.',
-      durationHintSec: 23,
+      durationHintSec: 22,
     },
   ];
 
@@ -2330,9 +2646,11 @@ function buildCuratedPlatformTourScript(
           'intro_auth',
           'student_portal',
           'wirds_grading',
+          'quran_recitation_49',
           'attendance_cron',
           'points_rewards',
           'ai_voice_control',
+          'leaderboard_telegram',
           'community_support_team',
         ])
       : focusRole === 'sheikh_teacher'
@@ -2344,7 +2662,9 @@ function buildCuratedPlatformTourScript(
           'teachers_groups',
           'attendance_cron',
           'points_rewards',
+          'quran_recitation_49',
           'ai_voice_control',
+          'leaderboard_telegram',
           'community_support_team',
         ])
       : focusRole === 'team'
@@ -2352,14 +2672,16 @@ function buildCuratedPlatformTourScript(
           'intro_auth',
           'topbar_overview',
           'students_bar',
+          'quran_recitation_49',
           'ai_voice_control',
+          'leaderboard_telegram',
           'community_support_team',
         ])
       : allScenes;
 
   return {
-    title: `جولة نموذج الذكاء الاصطناعي في ${academyName}`,
-    subtitle: 'شرح تفاعلي بالصوت والمؤشر الذكي لكل شاشة وكل زر في المنصة بالتفصيل',
+    title: `الدليل الشامل لكل مميزات ${academyName}`,
+    subtitle: 'شرح تفاعلي فوري بالصوت والمؤشر الذكي لكل شاشة وزر وميزة في المنصة',
     focusRole,
     model: 'gemini-3.8-flash-lite-tts',
     scriptSource: 'curated_fallback',
@@ -2384,6 +2706,8 @@ export async function generatePlatformTourScript(params: {
       ? params.focusRole
       : 'all';
 
+  const curatedBase = buildCuratedPlatformTourScript(academyName, focusRole);
+
   if (!params.forceRefresh) {
     try {
       const cachedRow = await db.get<{ script_json: string }>(
@@ -2392,16 +2716,23 @@ export async function generatePlatformTourScript(params: {
       );
       if (cachedRow?.script_json) {
         const parsedCached = JSON.parse(cachedRow.script_json) as PlatformTourScript;
-        if (parsedCached && Array.isArray(parsedCached.scenes) && parsedCached.scenes.length > 0) {
+        if (
+          parsedCached &&
+          Array.isArray(parsedCached.scenes) &&
+          parsedCached.scenes.length >= curatedBase.scenes.length &&
+          parsedCached.scenes.some((s) => s.sceneKey === 'quran_recitation_49') &&
+          parsedCached.scenes.some((s) => s.sceneKey === 'leaderboard_telegram')
+        ) {
           return parsedCached;
         }
       }
     } catch {
       // Ignore corrupt cache
     }
+    // Instant open: return full 12-scene curated script immediately without waiting for slow LLM JSON generation
+    return curatedBase;
   }
 
-  const curatedBase = buildCuratedPlatformTourScript(academyName, focusRole);
   if (!ai) {
     return curatedBase;
   }
@@ -2430,7 +2761,7 @@ export async function generatePlatformTourScript(params: {
   ].join('\n');
 
   try {
-    const candidateModels = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
+    const candidateModels = ['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const;
     let usedModel: string = candidateModels[0];
     let rawText = '';
     let lastModelErr: unknown = null;

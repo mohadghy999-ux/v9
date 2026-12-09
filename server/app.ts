@@ -2,6 +2,7 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Express, type NextFunction, type Request, type Response } from 'express';
+import compression from 'compression';
 import { initDatabase } from './db.ts';
 import { registerRoutes } from './routes.ts';
 import { runAutoAbsenceJob } from './pointsAndAttendance.ts';
@@ -29,6 +30,7 @@ const PRIVATE_GUIDE_VIDEO_PATH = path.resolve(
 export function createApiApp(): Express {
   const app = express();
   app.set('trust proxy', true);
+  app.use(compression({ threshold: 1024 }));
   app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/private-guide-video', (req, res) => {

@@ -685,7 +685,7 @@ export const AIVoiceAssistant: React.FC<AIVoiceAssistantProps> = ({
         }
       }
       if ((res.actionsExecuted || []).some((a) => a.ok) && onActionsExecuted) {
-        await onActionsExecuted();
+        void Promise.resolve(onActionsExecuted()).catch(() => undefined);
       }
     } catch (err) {
       setMessages((prev) => prev.map((m) => (m.id === userMsgId ? { ...m, failed: true } : m)));
@@ -793,7 +793,7 @@ export const AIVoiceAssistant: React.FC<AIVoiceAssistantProps> = ({
             }
           }
           if ((res.actionsExecuted || []).some((a) => a.ok) && onActionsExecuted) {
-            await onActionsExecuted();
+            void Promise.resolve(onActionsExecuted()).catch(() => undefined);
           }
         } catch (err) {
           setLocalError(err instanceof Error ? err.message : 'تعذر معالجة الرسالة الصوتية.');

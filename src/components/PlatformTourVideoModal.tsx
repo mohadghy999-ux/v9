@@ -28,8 +28,10 @@ export type TourSceneKey =
   | 'teachers_groups'
   | 'attendance_cron'
   | 'points_rewards'
+  | 'quran_recitation_49'
   | 'ai_voice_control'
   | 'student_portal'
+  | 'leaderboard_telegram'
   | 'community_support_team';
 
 export type TourFocusRole = 'all' | 'sheikh_teacher' | 'student' | 'team';
@@ -77,7 +79,7 @@ interface HitBox {
 }
 
 const FOCUS_OPTIONS: Array<{ id: TourFocusRole; label: string }> = [
-  { id: 'all', label: 'شامل لكل أجزاء المنصة' },
+  { id: 'all', label: 'شامل لكل مميزات المنصة' },
   { id: 'sheikh_teacher', label: 'دليل الشيخ والمعلم' },
   { id: 'student', label: 'دليل الطالب' },
   { id: 'team', label: 'أدوات فريق التطوير' },
@@ -90,7 +92,9 @@ const ADMIN_SIDEBAR_TABS: Array<{ key: TourSceneKey; label: string }> = [
   { key: 'wirds_grading', label: 'الحلقات والتسميع' },
   { key: 'attendance_cron', label: 'الحضور والغياب' },
   { key: 'points_rewards', label: 'النقاط والمكافآت' },
-  { key: 'ai_voice_control', label: 'المساعد الذكي' },
+  { key: 'quran_recitation_49', label: 'تلاوة 49 قارئاً' },
+  { key: 'ai_voice_control', label: 'المساعد الذكي AI' },
+  { key: 'leaderboard_telegram', label: 'لوحة الشرف وتليجرام' },
   { key: 'community_support_team', label: 'الدعم والأمان والفريق' },
 ];
 
@@ -309,10 +313,14 @@ function getSceneAccent(sceneKey: TourSceneKey): string {
       return '#D97706';
     case 'points_rewards':
       return '#7C3AED';
+    case 'quran_recitation_49':
+      return '#15803D';
     case 'ai_voice_control':
       return '#0891B2';
     case 'student_portal':
       return '#16A34A';
+    case 'leaderboard_telegram':
+      return '#0284C7';
     case 'community_support_team':
       return '#E11D48';
   }
@@ -785,11 +793,11 @@ function drawMockPlatformUI(
     sidebarTabBox = { x: sidebarX + 14, y: workspaceTop + 18, w: sidebarW - 28, h: 30 };
   } else {
     ADMIN_SIDEBAR_TABS.forEach((item, idx) => {
-      const ty = workspaceTop + 16 + idx * 44;
+      const ty = workspaceTop + 10 + idx * 38;
       const isActiveTab = item.key === scene.sceneKey;
-      const box: HitBox = { x: sidebarX + 12, y: ty, w: sidebarW - 24, h: 36 };
+      const box: HitBox = { x: sidebarX + 12, y: ty, w: sidebarW - 24, h: 32 };
       if (isActiveTab) sidebarTabBox = box;
-      drawRoundedRect(ctx, box.x, box.y, box.w, box.h, 9);
+      drawRoundedRect(ctx, box.x, box.y, box.w, box.h, 8);
       ctx.fillStyle = isActiveTab ? '#065F46' : '#F8FAFC';
       ctx.fill();
       if (isActiveTab) {
@@ -799,7 +807,7 @@ function drawMockPlatformUI(
       }
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      ctx.font = isActiveTab ? '800 12.5px Cairo, sans-serif' : '600 12px Cairo, sans-serif';
+      ctx.font = isActiveTab ? '800 12px Cairo, sans-serif' : '600 11.5px Cairo, sans-serif';
       ctx.fillStyle = isActiveTab ? '#FFFFFF' : '#334155';
       ctx.fillText(item.label, box.x + box.w - 14, box.y + box.h / 2 + 1);
     });
@@ -1419,62 +1427,192 @@ function drawMockPlatformUI(
     });
   }
 
-  // === SCENE 8: AI VOICE CONTROL ===
-  else if (scene.sceneKey === 'ai_voice_control') {
-    drawCardBox(ctx, wsX, wsY, wsW, wsH, 'المساعد الصوتي الذكي التفاعلي وقواعد التحكم');
+  // === SCENE 8: 49-RECITER QURAN PLAYBACK & REPETITION PAUSE MODES ===
+  else if (scene.sceneKey === 'quran_recitation_49') {
+    drawCardBox(ctx, wsX, wsY, wsW, wsH, 'مكتبة التلاوة القرآنية لـ 49 شيخاً وأوضاع الترديد والتحفيظ');
 
-    // Waveform banner
-    drawRoundedRect(ctx, wsX + 18, wsY + 42, wsW - 36, 94, 12);
+    // Reciter selection shelf (btn_reciter_select)
+    const reciterBox: HitBox = { x: wsX + 18, y: wsY + 42, w: wsW - 36, h: 66 };
+    hitBoxes.btn_reciter_select = reciterBox;
+    drawRoundedRect(ctx, reciterBox.x, reciterBox.y, reciterBox.w, reciterBox.h, 11);
+    ctx.fillStyle = '#F0FDF4';
+    ctx.fill();
+    ctx.strokeStyle = isFocused('btn_reciter_select') ? '#0EA5E9' : '#BBF7D0';
+    ctx.lineWidth = isFocused('btn_reciter_select') ? 2.5 : 1.2;
+    ctx.stroke();
+
+    const reciters = [
+      'ياسر الدوسري',
+      'ناصر القطامي',
+      'مشاري العفاسي',
+      'الحصري المعلم',
+      '+45 قارئاً',
+    ];
+    const rw = (reciterBox.w - 60) / reciters.length;
+    reciters.forEach((name, idx) => {
+      const rx = reciterBox.x + reciterBox.w - 14 - (idx + 1) * rw - idx * 8;
+      const picked = (isActivated('btn_reciter_select') && idx === 1) || (!isActivated('btn_reciter_select') && idx === 0);
+      drawButtonElement(ctx, { x: rx, y: reciterBox.y + 15, w: rw, h: 36 }, name, {
+        fill: picked ? '#065F46' : '#FFFFFF',
+        textFill: picked ? '#FFFFFF' : '#065F46',
+        border: '#A7F3D0',
+        font: '700 11.5px Cairo, sans-serif',
+        active: isFocused('btn_reciter_select') && idx === 1,
+        clicked: isActivated('btn_reciter_select') && idx === 1,
+      });
+    });
+
+    // Pause mode selector (btn_pause_mode)
+    const pauseBox: HitBox = { x: wsX + 18, y: wsY + 122, w: wsW - 36, h: 52 };
+    hitBoxes.btn_pause_mode = pauseBox;
+    drawRoundedRect(ctx, pauseBox.x, pauseBox.y, pauseBox.w, pauseBox.h, 10);
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fill();
+    ctx.strokeStyle = isFocused('btn_pause_mode') ? '#0EA5E9' : '#CBD5E1';
+    ctx.lineWidth = isFocused('btn_pause_mode') ? 2.5 : 1;
+    ctx.stroke();
+
+    const pauseModes = [
+      { lbl: '▶ تلاوة متصلة (الافتراضي بدون تقطيع)', on: !isActivated('btn_pause_mode') },
+      { lbl: '⏱ فاصل محدد بالثواني (مثلاً 4 ثوانٍ)', on: false },
+      { lbl: '🔁 وقت حسب طول الآية لترديد الطالب', on: isActivated('btn_pause_mode') },
+    ];
+    const pw = (pauseBox.w - 40) / 3;
+    pauseModes.forEach((m, idx) => {
+      const px = pauseBox.x + pauseBox.w - 12 - (idx + 1) * pw - idx * 8;
+      drawButtonElement(ctx, { x: px, y: pauseBox.y + 9, w: pw, h: 34 }, m.lbl, {
+        fill: m.on ? '#0284C7' : '#FFFFFF',
+        textFill: m.on ? '#FFFFFF' : '#334155',
+        border: '#CBD5E1',
+        font: '700 11px Cairo, sans-serif',
+        active: isFocused('btn_pause_mode') && idx === 2,
+        clicked: isActivated('btn_pause_mode') && idx === 2,
+      });
+    });
+
+    // Ayah Player & Preloaded Track Card (btn_ayah_track + btn_skip_pause)
+    const ayahCard: HitBox = { x: wsX + 18, y: wsY + 188, w: wsW - 36, h: 170 };
+    hitBoxes.btn_ayah_track = { x: ayahCard.x + 210, y: ayahCard.y, w: ayahCard.w - 210, h: ayahCard.h };
+    drawRoundedRect(ctx, ayahCard.x, ayahCard.y, ayahCard.w, ayahCard.h, 12);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+    ctx.strokeStyle = isFocused('btn_ayah_track') ? '#0EA5E9' : '#A7F3D0';
+    ctx.lineWidth = isFocused('btn_ayah_track') ? 2.5 : 1.5;
+    ctx.stroke();
+
+    ctx.textAlign = 'right';
+    ctx.font = '800 13.5px Cairo, sans-serif';
+    ctx.fillStyle = '#065F46';
+    ctx.fillText(
+      isActivated('btn_reciter_select')
+        ? '🎙 الشيخ ناصر القطامي — سورة البقرة (الآية 255 · آية الكرسي)'
+        : '🎙 الشيخ ياسر الدوسري — سورة الكهف (تحميل مسبق بدون تقطيع)',
+      ayahCard.x + ayahCard.w - 18,
+      ayahCard.y + 30
+    );
+
+    ctx.font = '700 15px Cairo, sans-serif';
+    ctx.fillStyle = '#0F172A';
+    ctx.fillText(
+      '﴿ اللَّهُ لَا إِلَٰهَ إِلَّا هُوَ الْحَيُّ الْقَيُّومُ ۚ لَا تَأْخُذُهُ سِنَةٌ وَلَا نَوْمٌ ﴾',
+      ayahCard.x + ayahCard.w - 18,
+      ayahCard.y + 72
+    );
+
+    ctx.font = '600 12px Cairo, sans-serif';
+    ctx.fillStyle = '#0284C7';
+    ctx.fillText(
+      isActivated('btn_skip_pause')
+        ? 'تم تخطي فترة الترديد والانتقال فوراً للآية التالية ✓'
+        : isActivated('btn_pause_mode')
+        ? '⏳ وقت ترديد الطالب (مهلة تلقائية حسب طول الآية)...'
+        : '⚡ الآية التالية محمّلة مسبقاً لضمان عدم الانقطاع بين الآيات',
+      ayahCard.x + ayahCard.w - 18,
+      ayahCard.y + 108
+    );
+
+    const skipBox: HitBox = { x: ayahCard.x + 18, y: ayahCard.y + 118, w: 224, h: 38 };
+    hitBoxes.btn_skip_pause = skipBox;
+    drawButtonElement(
+      ctx,
+      skipBox,
+      isActivated('btn_skip_pause') ? '✓ انتقل للآية التالية' : '⏭ تخطي وقت الترديد للآية التالية',
+      {
+        fill: isActivated('btn_skip_pause') ? '#059669' : '#0F172A',
+        font: '700 11.5px Cairo, sans-serif',
+        active: isFocused('btn_skip_pause'),
+        clicked: isActivated('btn_skip_pause'),
+      }
+    );
+  }
+
+  // === SCENE 9: AI VOICE, CAMERA & INSTANT COMMAND CONTROL ===
+  else if (scene.sceneKey === 'ai_voice_control') {
+    drawCardBox(ctx, wsX, wsY, wsW, wsH, 'المساعد الذكي الفوري (صوت + كاميرا + تنفيذ لحظي + مراقبة الطلاب)');
+
+    // Waveform banner + Instant Execution badge
+    drawRoundedRect(ctx, wsX + 18, wsY + 42, wsW - 36, 86, 12);
     ctx.fillStyle = '#0F172A';
     ctx.fill();
-    const bars = 28;
-    const bwArea = wsW - 140;
+    const bars = 26;
+    const bwArea = wsW - 320;
     const gap = bwArea / bars;
     for (let i = 0; i < bars; i++) {
       const h = (isSpeaking || isActivated('btn_ai_mic') || isActivated('btn_ai_speak_mute'))
-        ? 14 + 48 * Math.abs(Math.sin(tSec * 5.2 + i * 0.45))
+        ? 14 + 44 * Math.abs(Math.sin(tSec * 5.2 + i * 0.45))
         : 10 + 16 * Math.abs(Math.sin(tSec * 2 + i * 0.4));
-      drawRoundedRect(ctx, wsX + 70 + i * gap, wsY + 89 - h / 2, Math.max(5, gap * 0.55), h, 3);
+      drawRoundedRect(ctx, wsX + 46 + i * gap, wsY + 85 - h / 2, Math.max(5, gap * 0.55), h, 3);
       ctx.fillStyle = '#22D3EE';
       ctx.fill();
     }
+    drawButtonElement(ctx, { x: wsX + wsW - 252, y: wsY + 66, w: 214, h: 36 }, '⚡ تنفيذ فوري بمجرد الإرسال', {
+      fill: '#059669',
+      font: '800 12px Cairo, sans-serif',
+    });
 
-    // Mic + Send/Quick + Speak/Mute buttons
-    const micBox: HitBox = { x: wsX + wsW - 216, y: wsY + 150, w: 198, h: 42 };
-    const quickBox: HitBox = { x: wsX + 276, y: wsY + 150, w: wsW - 510, h: 42 };
-    const speakBox: HitBox = { x: wsX + 18, y: wsY + 150, w: 244, h: 42 };
+    // Mic + Camera | Instant Send & Quick Commands | Speak/Mute
+    const micCamBox: HitBox = { x: wsX + wsW - 252, y: wsY + 142, w: 234, h: 42 };
+    const quickBox: HitBox = { x: wsX + 260, y: wsY + 142, w: wsW - 524, h: 42 };
+    const speakBox: HitBox = { x: wsX + 18, y: wsY + 142, w: 230, h: 42 };
 
-    hitBoxes.btn_ai_mic = micBox;
+    hitBoxes.btn_ai_mic = micCamBox;
     hitBoxes.btn_ai_send_quick = quickBox;
     hitBoxes.btn_ai_speak_mute = speakBox;
 
-    drawButtonElement(ctx, micBox, isActivated('btn_ai_mic') ? '🎙 جاري الاستماع لصوتك...' : '🎙 تحدث بالميكروفون', {
+    drawButtonElement(ctx, { x: micCamBox.x + 120, y: micCamBox.y, w: 114, h: 42 }, isActivated('btn_ai_mic') ? '🎙 يستمع...' : '🎙 صوتياً', {
       fill: isActivated('btn_ai_mic') ? '#E11D48' : '#0891B2',
-      font: '700 12px Cairo, sans-serif',
+      font: '700 11.5px Cairo, sans-serif',
       active: isFocused('btn_ai_mic'),
       clicked: isActivated('btn_ai_mic'),
     });
+    drawButtonElement(ctx, { x: micCamBox.x, y: micCamBox.y, w: 112, h: 42 }, '📷 تصوير مصحف', {
+      fill: '#EFF6FF',
+      textFill: '#1D4ED8',
+      border: '#BFDBFE',
+      font: '700 11px Cairo, sans-serif',
+      active: isFocused('btn_ai_mic'),
+    });
 
-    drawButtonElement(ctx, quickBox, '⚡ أوامر سريعة (ملخص اليوم / تعديل نقاط) + إرسال', {
-      fill: '#ECFDF5',
-      textFill: '#065F46',
+    drawButtonElement(ctx, quickBox, '⚡ أوامر سريعة وإرسال فوري (نقاط · حضور · تلاوة)', {
+      fill: isActivated('btn_ai_send_quick') ? '#059669' : '#ECFDF5',
+      textFill: isActivated('btn_ai_send_quick') ? '#FFFFFF' : '#065F46',
       border: '#A7F3D0',
-      font: '700 12px Cairo, sans-serif',
+      font: '700 11.5px Cairo, sans-serif',
       active: isFocused('btn_ai_send_quick'),
       clicked: isActivated('btn_ai_send_quick'),
     });
 
-    drawButtonElement(ctx, speakBox, isActivated('btn_ai_speak_mute') ? '🔊 جاري نطق الرد بالعربية...' : '🔊 سماع الرد / 🔇 إيقاف', {
+    drawButtonElement(ctx, speakBox, isActivated('btn_ai_speak_mute') ? '🔊 جاري نطق الرد...' : '🔊 رد صوتي تلقائي / كتم', {
       fill: '#E0F2FE',
       textFill: '#0369A1',
       border: '#BAE6FD',
-      font: '700 11.5px Cairo, sans-serif',
+      font: '700 11px Cairo, sans-serif',
       active: isFocused('btn_ai_speak_mute'),
       clicked: isActivated('btn_ai_speak_mute'),
     });
 
-    // AI Rules Save card
-    const rulesBox: HitBox = { x: wsX + 18, y: wsY + 210, w: wsW - 36, h: 112 };
+    // AI Rules Save + Student AI Chat Monitor card
+    const rulesBox: HitBox = { x: wsX + 18, y: wsY + 198, w: wsW - 36, h: 160 };
     hitBoxes.btn_ai_rules_save = rulesBox;
     drawRoundedRect(ctx, rulesBox.x, rulesBox.y, rulesBox.w, rulesBox.h, 11);
     ctx.fillStyle = '#F8FAFC';
@@ -1484,10 +1622,20 @@ function drawMockPlatformUI(
     ctx.stroke();
 
     ctx.textAlign = 'right';
-    ctx.font = '700 13px Cairo, sans-serif';
+    ctx.font = '800 13px Cairo, sans-serif';
     ctx.fillStyle = '#0F172A';
-    ctx.fillText('إدارة قواعد المساعد الذكي (للشيخ وفريق العمل): ☑ المساعد مفعّل · ☑ السماح بتنفيذ أوامر الشيخ', rulesBox.x + rulesBox.w - 16, rulesBox.y + 32);
-    drawButtonElement(ctx, { x: rulesBox.x + 16, y: rulesBox.y + 56, w: 196, h: 38 }, isActivated('btn_ai_rules_save') ? 'تم حفظ القواعد ✓' : 'حفظ إعدادات المساعد', {
+    ctx.fillText('إدارة قواعد AI: ☑ المساعد مفعّل · ☑ أوامر إدارية فورية · ☑ تعديل النقاط', rulesBox.x + rulesBox.w - 16, rulesBox.y + 30);
+
+    drawRoundedRect(ctx, rulesBox.x + 16, rulesBox.y + 48, rulesBox.w - 32, 46, 8);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fill();
+    ctx.strokeStyle = '#E2E8F0';
+    ctx.stroke();
+    ctx.font = '600 12px Cairo, sans-serif';
+    ctx.fillStyle = '#334155';
+    ctx.fillText('👁 مراقبة محادثات الطلاب مع AI: عرض كل أسئلة الطلاب وصورهم وردود الذكاء الاصطناعي الحية', rulesBox.x + rulesBox.w - 30, rulesBox.y + 74);
+
+    drawButtonElement(ctx, { x: rulesBox.x + 16, y: rulesBox.y + 106, w: 220, h: 38 }, isActivated('btn_ai_rules_save') ? 'تم حفظ القواعد بنجاح ✓' : 'حفظ صلاحيات وقواعد AI', {
       fill: '#065F46',
       font: '700 12px Cairo, sans-serif',
       active: isFocused('btn_ai_rules_save'),
@@ -1600,7 +1748,116 @@ function drawMockPlatformUI(
     }
   }
 
-  // === SCENE 10: COMMUNITY, SUPPORT, SECURITY & TEAM TOOLS ===
+  // === SCENE 11: LEADERBOARD & TELEGRAM BOT / REPORTS ===
+  else if (scene.sceneKey === 'leaderboard_telegram') {
+    const halfW = (wsW - 14) / 2;
+
+    // Right Card: Interactive Leaderboard (btn_leaderboard_rank)
+    drawCardBox(ctx, wsX + halfW + 14, wsY, halfW, wsH, 'لوحة الشرف والترتيب التفاعلية للطلاب');
+    const lbBox: HitBox = { x: wsX + halfW + 28, y: wsY + 42, w: halfW - 28, h: 256 };
+    hitBoxes.btn_leaderboard_rank = lbBox;
+    const leaders = [
+      { rank: '🥇 1', name: 'يوسف أحمد محمود', pts: '485 نقطة · 10/10' },
+      { rank: '🥈 2', name: 'عبد الرحمن محمد السعدني', pts: '440 نقطة · 98% حضور' },
+      { rank: '🥉 3', name: 'حمزة خالد السعدني', pts: '395 نقطة · حلقة الفجر' },
+      { rank: '⭐ 4', name: 'عمر طارق إبراهيم', pts: '370 نقطة · مراجعة متقنة' },
+    ];
+    leaders.forEach((row, idx) => {
+      const ry = lbBox.y + idx * 54;
+      drawRoundedRect(ctx, lbBox.x, ry, lbBox.w, 46, 10);
+      ctx.fillStyle = idx === 0 ? '#FEF3C7' : '#F8FAFC';
+      ctx.fill();
+      ctx.strokeStyle = isFocused('btn_leaderboard_rank') && idx === 0 ? '#0EA5E9' : idx === 0 ? '#F59E0B' : '#E2E8F0';
+      ctx.lineWidth = isFocused('btn_leaderboard_rank') && idx === 0 ? 2.5 : 1;
+      ctx.stroke();
+
+      ctx.textAlign = 'right';
+      ctx.font = '800 13px Cairo, sans-serif';
+      ctx.fillStyle = '#0F172A';
+      ctx.fillText(`${row.rank}  ${row.name}`, lbBox.x + lbBox.w - 14, ry + 26);
+
+      ctx.textAlign = 'left';
+      ctx.font = '700 11.5px Cairo, sans-serif';
+      ctx.fillStyle = '#065F46';
+      ctx.fillText(row.pts, lbBox.x + 14, ry + 26);
+    });
+    drawRoundedRect(ctx, lbBox.x, lbBox.y + 224, lbBox.w, 40, 9);
+    ctx.fillStyle = '#ECFDF5';
+    ctx.fill();
+    ctx.textAlign = 'right';
+    ctx.font = '700 11.5px Cairo, sans-serif';
+    ctx.fillStyle = '#065F46';
+    ctx.fillText(
+      isActivated('btn_leaderboard_rank') ? 'تمت تصفية الترتيب حسب الحلقة والشهر ✓' : 'تحديث فوري للمراكز حسب النقاط والالتزام اليومي',
+      lbBox.x + lbBox.w - 14,
+      lbBox.y + 247
+    );
+
+    // Left Card: Telegram Personal Link, Group Join & Instant/Weekly Reports
+    drawCardBox(ctx, wsX, wsY, halfW, wsH, 'الربط مع تليجرام وتقارير أولياء الأمور');
+
+    const tgPersonalBox: HitBox = { x: wsX + 16, y: wsY + 46, w: halfW - 32, h: 66 };
+    hitBoxes.btn_tg_personal_link = tgPersonalBox;
+    drawRoundedRect(ctx, tgPersonalBox.x, tgPersonalBox.y, tgPersonalBox.w, tgPersonalBox.h, 10);
+    ctx.fillStyle = '#F0F9FF';
+    ctx.fill();
+    ctx.strokeStyle = isFocused('btn_tg_personal_link') ? '#0EA5E9' : '#BAE6FD';
+    ctx.lineWidth = isFocused('btn_tg_personal_link') ? 2.5 : 1;
+    ctx.stroke();
+    drawButtonElement(
+      ctx,
+      { x: tgPersonalBox.x + 12, y: tgPersonalBox.y + 13, w: tgPersonalBox.w - 24, h: 40 },
+      isActivated('btn_tg_personal_link') ? '✓ تم فتح رابط ربط ولي الأمر بالبوت الشخصي' : '✈ ربط بوت تليجرام الشخصي لولي الأمر والطالب',
+      {
+        fill: '#0284C7',
+        font: '700 11.5px Cairo, sans-serif',
+        active: isFocused('btn_tg_personal_link'),
+        clicked: isActivated('btn_tg_personal_link'),
+      }
+    );
+
+    const tgGroupBox: HitBox = { x: wsX + 16, y: wsY + 126, w: halfW - 32, h: 52 };
+    hitBoxes.btn_tg_group_join = tgGroupBox;
+    drawButtonElement(
+      ctx,
+      tgGroupBox,
+      isActivated('btn_tg_group_join') ? '✓ انضمام لجروب تليجرام الرسمي للمنصة' : '📣 الانضمام لقناة وجروب المنصة على تليجرام',
+      {
+        fill: '#ECFDF5',
+        textFill: '#065F46',
+        border: '#A7F3D0',
+        font: '700 12px Cairo, sans-serif',
+        active: isFocused('btn_tg_group_join'),
+        clicked: isActivated('btn_tg_group_join'),
+      }
+    );
+
+    const tgReportBox: HitBox = { x: wsX + 16, y: wsY + 194, w: halfW - 32, h: 112 };
+    hitBoxes.btn_tg_send_report = tgReportBox;
+    drawRoundedRect(ctx, tgReportBox.x, tgReportBox.y, tgReportBox.w, tgReportBox.h, 10);
+    ctx.fillStyle = '#F8FAFC';
+    ctx.fill();
+    ctx.strokeStyle = isFocused('btn_tg_send_report') ? '#0EA5E9' : '#CBD5E1';
+    ctx.lineWidth = isFocused('btn_tg_send_report') ? 2.5 : 1;
+    ctx.stroke();
+    ctx.textAlign = 'right';
+    ctx.font = '700 12px Cairo, sans-serif';
+    ctx.fillStyle = '#0F172A';
+    ctx.fillText('التقرير الأسبوعي التلقائي + التقارير الفورية لأولياء الأمور', tgReportBox.x + tgReportBox.w - 14, tgReportBox.y + 28);
+    drawButtonElement(
+      ctx,
+      { x: tgReportBox.x + 14, y: tgReportBox.y + 52, w: tgReportBox.w - 28, h: 42 },
+      isActivated('btn_tg_send_report') ? 'تم إرسال ملخص الأداء على تليجرام الآن ✓' : '📤 إرسال التقرير الفوري / اختبار الإرسال الأسبوعي',
+      {
+        fill: isActivated('btn_tg_send_report') ? '#059669' : '#065F46',
+        font: '700 11.5px Cairo, sans-serif',
+        active: isFocused('btn_tg_send_report'),
+        clicked: isActivated('btn_tg_send_report'),
+      }
+    );
+  }
+
+  // === SCENE 12: COMMUNITY, SUPPORT, SECURITY & TEAM TOOLS ===
   else if (scene.sceneKey === 'community_support_team') {
     const halfW = (wsW - 14) / 2;
 
@@ -2137,6 +2394,10 @@ export const PlatformTourVideoModal: React.FC<PlatformTourVideoModalProps> = ({
         const nextScene = script.scenes[sceneIndex + 1];
         if (nextScene && !audioCacheRef.current.has(nextScene.id)) {
           void fetchSceneAudioBase64(nextScene).catch(() => undefined);
+        }
+        const nextScene2 = script.scenes[sceneIndex + 2];
+        if (nextScene2 && !audioCacheRef.current.has(nextScene2.id)) {
+          void fetchSceneAudioBase64(nextScene2).catch(() => undefined);
         }
       } catch (err) {
         if (!cancelled) {

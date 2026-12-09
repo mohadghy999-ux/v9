@@ -50,6 +50,7 @@ import {
   buildDailyAbsenceReport,
   buildWeeklyStudentReport,
   getMessagingSettings,
+  invalidateMessagingSettingsCache,
 } from './reports.ts';
 import {
   DEFAULT_TELEGRAM_GROUP_CHAT_ID,
@@ -222,11 +223,22 @@ function getClientIp(req: Request): string {
   return req.ip || 'unknown';
 }
 
+let maintenanceCache: { active: boolean; expiresAt: number } | null = null;
+
+function invalidatePlatformFlagsCache(): void {
+  maintenanceCache = null;
+}
+
 async function isPlatformMaintenanceActive(): Promise<boolean> {
+  if (maintenanceCache && maintenanceCache.expiresAt > Date.now()) {
+    return maintenanceCache.active;
+  }
   const row = await db.get<{ maintenance_mode: number }>(
     'SELECT maintenance_mode FROM platform_settings WHERE id = 1'
   );
-  return Boolean(row?.maintenance_mode);
+  const active = Boolean(row?.maintenance_mode);
+  maintenanceCache = { active, expiresAt: Date.now() + 5_000 };
+  return active;
 }
 
 const MAINTENANCE_ERROR_PAYLOAD = {
@@ -619,13 +631,20 @@ export function registerRoutes(app: Express): void {
   app.get(
     '/api/public/bootstrap',
     ah(async (_req, res) => {
-      const sheikh = await db.get("SELECT id FROM users WHERE role = 'sheikh' LIMIT 1");
-      const settings = await db.get<Record<string, unknown>>(`
-        SELECT academy_name, student_registration_open, teacher_registration_open, maintenance_mode, ai_enabled
-        FROM platform_settings WHERE id = 1
-      `);
-      const teamAccess = await db.get<{ is_enabled: number }>('SELECT is_enabled FROM team_access_settings WHERE id = 1');
-      const groups = await db.all('SELECT id, name, schedule_days FROM groups ORDER BY id ASC');
+      const [sheikh, settings, teamAccess, groups] = await Promise.all([
+        db.get("SELECT id FROM users WHERE role = 'sheikh' LIMIT 1"),
+        db.get<Record<string, unknown>>(`
+          SELECT academy_name, student_registration_open, teacher_registration_open, maintenance_mode, ai_enabled
+          FROM platform_settings WHERE id = 1
+        `),
+        db.get<{ is_enabled: number }>('SELECT is_enabled FROM team_access_settings WHERE id = 1'),
+        db.all('SELECT id, name, schedule_days FROM groups ORDER BY id ASC'),
+      ]);
+
+      maintenanceCache = {
+        active: Boolean(settings?.maintenance_mode),
+        expiresAt: Date.now() + 5_000,
+      };
 
       res.json({
         sheikhExists: Boolean(sheikh),
@@ -2081,74 +2100,91 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const student = await db.get(
-        `SELECT u.id, u.student_code, u.full_name, u.phone, u.username, u.status,
-                u.age, u.memorization_level, u.is_khatem, u.group_id, u.avatar_url, u.created_at,
-                u.parent_relation,
-                u.telegram_chat_id, u.telegram_username, u.telegram_linked_at,
-                g.name as group_name, g.schedule_days, t.full_name as teacher_name
-         FROM users u
-         LEFT JOIN groups g ON g.id = u.group_id
-         LEFT JOIN users t ON t.id = g.teacher_id
-         WHERE u.id = ? AND u.role = 'student'`,
-        targetStudentId
-      );
+      const [
+        student,
+        platformSettings,
+        telegramContext,
+        points,
+        memorization,
+        wirds,
+        attendance,
+        assignments,
+        rewards,
+        rewardRequests,
+        notifications,
+      ] = await Promise.all([
+        db.get(
+          `SELECT u.id, u.student_code, u.full_name, u.phone, u.username, u.status,
+                  u.age, u.memorization_level, u.is_khatem, u.group_id, u.avatar_url, u.created_at,
+                  u.parent_relation,
+                  u.telegram_chat_id, u.telegram_username, u.telegram_linked_at,
+                  g.name as group_name, g.schedule_days, t.full_name as teacher_name
+           FROM users u
+           LEFT JOIN groups g ON g.id = u.group_id
+           LEFT JOIN users t ON t.id = g.teacher_id
+           WHERE u.id = ? AND u.role = 'student'`,
+          targetStudentId
+        ),
+        db.get<{ ai_enabled: number; academy_name: string }>(
+          'SELECT ai_enabled, academy_name FROM platform_settings WHERE id = 1'
+        ),
+        (async () => {
+          const msgSettings = await getMessagingSettings();
+          const telegramGroupChatId = getEffectiveTelegramGroupChatId(msgSettings);
+          const groupInviteResult = await resolveTelegramGroupInviteLink(msgSettings).catch(() => ({
+            inviteUrl: null,
+            groupChatId: telegramGroupChatId,
+            source: 'unavailable' as const,
+          }));
+          return { msgSettings, telegramGroupChatId, groupInviteResult };
+        })(),
+        getStudentPointsSummary(targetStudentId),
+        db.all(
+          `SELECT * FROM memorization_records WHERE student_id = ? ORDER BY recorded_date DESC, id DESC`,
+          targetStudentId
+        ),
+        db.all(
+          `SELECT * FROM student_wirds
+           WHERE student_id = ?
+           ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, target_date DESC, id DESC
+           LIMIT 120`,
+          targetStudentId
+        ),
+        db.all(
+          `SELECT * FROM attendance_records WHERE student_id = ? ORDER BY attendance_date DESC`,
+          targetStudentId
+        ),
+        db.all(
+          `SELECT a.* FROM assignments a
+           JOIN users u ON u.id = ?
+           WHERE a.student_id = u.id OR (a.student_id IS NULL AND a.group_id = u.group_id)
+           ORDER BY a.due_date ASC`,
+          targetStudentId
+        ),
+        db.all('SELECT * FROM rewards WHERE is_active = 1 ORDER BY points_cost ASC'),
+        db.all(
+          `SELECT rr.*, r.title as reward_title
+           FROM reward_requests rr
+           JOIN rewards r ON r.id = rr.reward_id
+           WHERE rr.student_id = ?
+           ORDER BY rr.created_at DESC`,
+          targetStudentId
+        ),
+        db.all(
+          `SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30`,
+          targetStudentId
+        ),
+      ]);
 
       if (!student) {
         res.status(404).json({ error: 'حساب الطالب غير موجود.' });
         return;
       }
 
-      const platformSettings = await db.get<{ ai_enabled: number; academy_name: string }>(
-        'SELECT ai_enabled, academy_name FROM platform_settings WHERE id = 1'
-      );
-      const msgSettings = await getMessagingSettings();
+      const { msgSettings, telegramGroupChatId, groupInviteResult } = telegramContext;
       const botToken = getEffectiveTelegramBotToken(msgSettings);
       const botUsername = (msgSettings.telegram_bot_username || '').trim();
       const telegramConnectUrl = botUsername ? `https://t.me/${botUsername}` : 'https://t.me';
-      const telegramGroupChatId = getEffectiveTelegramGroupChatId(msgSettings);
-      const groupInviteResult = await resolveTelegramGroupInviteLink(msgSettings).catch(() => ({
-        inviteUrl: null,
-        groupChatId: telegramGroupChatId,
-        source: 'unavailable' as const,
-      }));
-
-      const points = await getStudentPointsSummary(targetStudentId);
-      const memorization = await db.all(
-        `SELECT * FROM memorization_records WHERE student_id = ? ORDER BY recorded_date DESC, id DESC`,
-        targetStudentId
-      );
-      const wirds = await db.all(
-        `SELECT * FROM student_wirds
-         WHERE student_id = ?
-         ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, target_date DESC, id DESC
-         LIMIT 120`,
-        targetStudentId
-      );
-      const attendance = await db.all(
-        `SELECT * FROM attendance_records WHERE student_id = ? ORDER BY attendance_date DESC`,
-        targetStudentId
-      );
-      const assignments = await db.all(
-        `SELECT a.* FROM assignments a
-         JOIN users u ON u.id = ?
-         WHERE a.student_id = u.id OR (a.student_id IS NULL AND a.group_id = u.group_id)
-         ORDER BY a.due_date ASC`,
-        targetStudentId
-      );
-      const rewards = await db.all('SELECT * FROM rewards WHERE is_active = 1 ORDER BY points_cost ASC');
-      const rewardRequests = await db.all(
-        `SELECT rr.*, r.title as reward_title
-         FROM reward_requests rr
-         JOIN rewards r ON r.id = rr.reward_id
-         WHERE rr.student_id = ?
-         ORDER BY rr.created_at DESC`,
-        targetStudentId
-      );
-      const notifications = await db.all(
-        `SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 30`,
-        targetStudentId
-      );
 
       const personalConnectUrl = botUsername
         ? `https://t.me/${botUsername}?start=${createStudentTelegramStartToken(targetStudentId)}`
@@ -2837,7 +2873,28 @@ export function registerRoutes(app: Express): void {
       const todayCairo = getAcademyDateString();
 
       const nowIso = new Date().toISOString();
-      const [students, teachers, groups] = await Promise.all([
+      const isElevatedAdmin = req.auth!.role === 'team' || req.auth!.role === 'sheikh';
+      const [
+        students,
+        teachers,
+        groups,
+        absRow,
+        absDedRow,
+        ptsAwardRow,
+        ptsDedRow,
+        msgSettingsForOverview,
+        openSupportRow,
+        unreadSupportRow,
+        settings,
+        holidays,
+        rewards,
+        rewardRequests,
+        todayAttendance,
+        recentMemorization,
+        assignments,
+        studentWirds,
+        elevatedExtras,
+      ] = await Promise.all([
         db.all<Record<string, unknown>>(
           `SELECT u.id, u.student_code, u.full_name, u.phone, u.username, u.status,
                   u.age, u.memorization_level, u.is_khatem, u.group_id, u.must_attend, u.created_at,
@@ -2866,9 +2923,6 @@ export function registerRoutes(app: Express): void {
            LEFT JOIN users t ON t.id = g.teacher_id
            ORDER BY g.id ASC`
         ),
-      ]);
-
-      const [absRow, absDedRow, ptsAwardRow, ptsDedRow] = await Promise.all([
         db.get<{ c: number }>(`SELECT COUNT(*) as c FROM attendance_records WHERE attendance_date = ? AND status = 'absent'`, todayCairo),
         db.get<{ s: number }>(
           `SELECT COALESCE(ABS(SUM(amount)), 0) as s
@@ -2888,27 +2942,7 @@ export function registerRoutes(app: Express): void {
            WHERE amount < 0 AND COALESCE(wallet_scope, 'both') != 'rewards_only' AND substr(created_at, 1, 10) = ?`,
           todayCairo
         ),
-      ]);
-
-      const todayAbsences = Number(absRow?.c || 0);
-      const todayAbsenceDeductions = roundToOneDecimal(Number(absDedRow?.s || 0));
-      const todayPointsAwarded = roundToOneDecimal(Number(ptsAwardRow?.s || 0));
-      const todayPointsDeducted = roundToOneDecimal(Number(ptsDedRow?.s || 0));
-      const msgSettingsForOverview = await getMessagingSettings().catch(() => null);
-      const overviewBotUsername = (msgSettingsForOverview?.telegram_bot_username || '').trim();
-      for (const st of students) {
-        st.points_balance = roundToOneDecimal(Number(st.points_balance || 0));
-        st.reward_points_balance = roundToOneDecimal(Number(st.reward_points_balance || 0));
-        const sid = Number(st.id);
-        st.telegram_connect_url =
-          overviewBotUsername && Number.isInteger(sid) && sid > 0
-            ? `https://t.me/${overviewBotUsername}?start=${createStudentTelegramStartToken(sid)}`
-            : overviewBotUsername
-            ? `https://t.me/${overviewBotUsername}`
-            : null;
-      }
-
-      const [openSupportRow, unreadSupportRow, settings, holidays, rewards] = await Promise.all([
+        getMessagingSettings().catch(() => null),
         db.get<{ c: number }>(`SELECT COUNT(*) as c FROM student_support_conversations WHERE status = 'open'`),
         db.get<{ c: number }>(
           `SELECT COUNT(*) as c FROM student_support_messages
@@ -2917,12 +2951,6 @@ export function registerRoutes(app: Express): void {
         db.get('SELECT * FROM platform_settings WHERE id = 1'),
         db.all('SELECT * FROM official_holidays ORDER BY holiday_date DESC'),
         db.all('SELECT * FROM rewards ORDER BY id ASC'),
-      ]);
-
-      const openSupport = Number(openSupportRow?.c || 0);
-      const unreadSupport = Number(unreadSupportRow?.c || 0);
-
-      const [rewardRequests, todayAttendance, recentMemorization, assignments] = await Promise.all([
         db.all(
           `SELECT rr.*, u.full_name as student_name, u.student_code, r.title as reward_title
            FROM reward_requests rr
@@ -2953,7 +2981,54 @@ export function registerRoutes(app: Express): void {
            LEFT JOIN users u ON u.id = a.student_id
            ORDER BY a.due_date ASC, a.id DESC`
         ),
+        db.all(
+          `SELECT w.*, u.full_name as student_name, u.student_code, u.is_khatem
+           FROM student_wirds w
+           JOIN users u ON u.id = w.student_id
+           ORDER BY CASE WHEN w.status = 'pending' THEN 0 ELSE 1 END, w.target_date DESC, w.id DESC
+           LIMIT 250`
+        ),
+        isElevatedAdmin
+          ? Promise.all([
+              db.all('SELECT * FROM team_audit_logs ORDER BY created_at DESC LIMIT 100'),
+              db.all('SELECT * FROM technical_logs ORDER BY created_at DESC LIMIT 80'),
+              db.all(
+                `SELECT i.*, u.full_name as student_name, u.student_code
+                 FROM account_impersonation_sessions i
+                 JOIN users u ON u.id = i.student_id
+                 ORDER BY i.started_at DESC LIMIT 40`
+              ),
+              db.all(
+                `SELECT adt.*, u.full_name as student_name, u.student_code
+                 FROM absence_deduction_transactions adt
+                 JOIN users u ON u.id = adt.student_id
+                 ORDER BY adt.created_at DESC LIMIT 80`
+              ),
+              db.get(`SELECT is_enabled, rotated_at, updated_at FROM team_access_settings WHERE id = 1`),
+              db.get(`SELECT id, full_name, phone, status, created_at FROM users WHERE role = 'sheikh' LIMIT 1`),
+            ])
+          : Promise.resolve(null),
       ]);
+
+      const todayAbsences = Number(absRow?.c || 0);
+      const todayAbsenceDeductions = roundToOneDecimal(Number(absDedRow?.s || 0));
+      const todayPointsAwarded = roundToOneDecimal(Number(ptsAwardRow?.s || 0));
+      const todayPointsDeducted = roundToOneDecimal(Number(ptsDedRow?.s || 0));
+      const overviewBotUsername = (msgSettingsForOverview?.telegram_bot_username || '').trim();
+      for (const st of students) {
+        st.points_balance = roundToOneDecimal(Number(st.points_balance || 0));
+        st.reward_points_balance = roundToOneDecimal(Number(st.reward_points_balance || 0));
+        const sid = Number(st.id);
+        st.telegram_connect_url =
+          overviewBotUsername && Number.isInteger(sid) && sid > 0
+            ? `https://t.me/${overviewBotUsername}?start=${createStudentTelegramStartToken(sid)}`
+            : overviewBotUsername
+            ? `https://t.me/${overviewBotUsername}`
+            : null;
+      }
+
+      const openSupport = Number(openSupportRow?.c || 0);
+      const unreadSupport = Number(unreadSupportRow?.c || 0);
 
       const stats = {
         totalStudents: students.length,
@@ -2971,27 +3046,8 @@ export function registerRoutes(app: Express): void {
       };
 
       const extra: Record<string, unknown> = {};
-      if (req.auth!.role === 'team' || req.auth!.role === 'sheikh') {
-        const [auditLogs, technicalLogs, impersonationLogs, absenceLedger] = await Promise.all([
-          db.all('SELECT * FROM team_audit_logs ORDER BY created_at DESC LIMIT 100'),
-          db.all('SELECT * FROM technical_logs ORDER BY created_at DESC LIMIT 80'),
-          db.all(
-            `SELECT i.*, u.full_name as student_name, u.student_code
-             FROM account_impersonation_sessions i
-             JOIN users u ON u.id = i.student_id
-             ORDER BY i.started_at DESC LIMIT 40`
-          ),
-          db.all(
-            `SELECT adt.*, u.full_name as student_name, u.student_code
-             FROM absence_deduction_transactions adt
-             JOIN users u ON u.id = adt.student_id
-             ORDER BY adt.created_at DESC LIMIT 80`
-          ),
-        ]);
-        const [teamAccessInfo, sheikhOwner] = await Promise.all([
-          db.get(`SELECT is_enabled, rotated_at, updated_at FROM team_access_settings WHERE id = 1`),
-          db.get(`SELECT id, full_name, phone, status, created_at FROM users WHERE role = 'sheikh' LIMIT 1`),
-        ]);
+      if (elevatedExtras) {
+        const [auditLogs, technicalLogs, impersonationLogs, absenceLedger, teamAccessInfo, sheikhOwner] = elevatedExtras;
         extra.auditLogs = auditLogs;
         extra.technicalLogs = technicalLogs;
         extra.impersonationLogs = impersonationLogs;
@@ -2999,14 +3055,6 @@ export function registerRoutes(app: Express): void {
         extra.teamAccessInfo = teamAccessInfo;
         extra.sheikhOwner = sheikhOwner;
       }
-
-      const studentWirds = await db.all(
-        `SELECT w.*, u.full_name as student_name, u.student_code, u.is_khatem
-         FROM student_wirds w
-         JOIN users u ON u.id = w.student_id
-         ORDER BY CASE WHEN w.status = 'pending' THEN 0 ELSE 1 END, w.target_date DESC, w.id DESC
-         LIMIT 250`
-      );
 
       res.json({
         stats,
@@ -3936,6 +3984,7 @@ export function registerRoutes(app: Express): void {
         now
       );
 
+      invalidatePlatformFlagsCache();
       await logAudit({
         actorType: req.auth!.role,
         actorId: req.auth!.userId || req.auth!.teamSessionId,
@@ -3968,6 +4017,7 @@ export function registerRoutes(app: Express): void {
         enabled ? 1 : 0,
         now
       );
+      invalidatePlatformFlagsCache();
 
       await logAudit({
         actorType: 'team',
@@ -5686,6 +5736,7 @@ export function registerRoutes(app: Express): void {
       nextSheikhChatId,
       now
     );
+    invalidateMessagingSettingsCache();
 
     if (!nextGroupInviteLink && nextGroupChatId) {
       await resolveTelegramGroupInviteLink(
@@ -5748,6 +5799,7 @@ export function registerRoutes(app: Express): void {
           originUrl,
           actorLabel: req.auth!.label,
         });
+        invalidateMessagingSettingsCache();
         res.json({ ...result, ...(await getTelegramStatusPayload({ originUrl, forceConnectionCheck: true })) });
       } catch (err) {
         res.status(400).json({

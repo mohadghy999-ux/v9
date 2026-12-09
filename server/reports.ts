@@ -48,9 +48,21 @@ export function normalizePhoneForMatch(raw: string): string {
   return digits;
 }
 
+let cachedMsgSettings: { row: MessagingSettingsRow; expiresAt: number } | null = null;
+
+export function invalidateMessagingSettingsCache(): void {
+  cachedMsgSettings = null;
+}
+
 export async function getMessagingSettings(): Promise<MessagingSettingsRow> {
+  if (cachedMsgSettings && cachedMsgSettings.expiresAt > Date.now()) {
+    return cachedMsgSettings.row;
+  }
   const row = await db.get<MessagingSettingsRow>('SELECT * FROM whatsapp_settings WHERE id = 1');
-  if (row) return row;
+  if (row) {
+    cachedMsgSettings = { row, expiresAt: Date.now() + 15_000 };
+    return row;
+  }
   const now = new Date().toISOString();
   await db.run(
     `INSERT INTO whatsapp_settings (
@@ -64,6 +76,7 @@ export async function getMessagingSettings(): Promise<MessagingSettingsRow> {
   if (!created) {
     throw new Error('تعذر تهيئة إعدادات بوت تليجرام والتقارير.');
   }
+  cachedMsgSettings = { row: created, expiresAt: Date.now() + 15_000 };
   return created;
 }
 
