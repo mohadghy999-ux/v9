@@ -4,12 +4,17 @@ import { db, logAudit, logTechnical } from './db.ts';
 import { createNotification, markStudentAttendance } from './pointsAndAttendance.ts';
 import { getAcademyDateString, hashSecret, normalizePhone } from './security.ts';
 import { evaluateWirdSession, formatPointsSigned, partitionStudentWirds } from './wirdScoring.ts';
-import { buildYasserDosariRecitation, type QuranRecitationPayload } from './quranRecitation.ts';
+import {
+  QURAN_RECITERS,
+  buildQuranRecitation,
+  tryParseDirectRecitationRequest,
+  type QuranRecitationPayload,
+} from './quranRecitation.ts';
 
 function getApiKey(): string | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') return null;
-  return apiKey;
+  const raw = process.env.GEMINI_API_KEY?.trim().replace(/^["']|["']$/g, '').trim();
+  if (!raw || raw === 'MY_GEMINI_API_KEY') return null;
+  return raw;
 }
 
 let cachedAi: GoogleGenAI | null = null;
@@ -22,7 +27,7 @@ function getAiClient(): GoogleGenAI | null {
     cachedAi = new GoogleGenAI({
       apiKey,
       httpOptions: {
-        timeout: 30_000,
+        timeout: 22_000,
         headers: {
           'User-Agent': 'aistudio-build',
         },
@@ -188,10 +193,12 @@ async function generateUniqueStudentCode(): Promise<string> {
   return `STD-${Date.now().toString().slice(-5)}`;
 }
 
+const SUPPORTED_RECITERS_SUMMARY = QURAN_RECITERS.map((r) => r.name.replace(/^الشيخ\s+/, '')).join('، ');
+
 const PLAY_QURAN_RECITATION_TOOL: FunctionDeclaration = {
   name: 'play_quran_recitation',
   description:
-    'تشغيل تلاوة آية أو مجموعة آيات أو سورة من القرآن الكريم بصوت فضيلة الشيخ ياسر الدوسري. استخدم هذه الأداة فوراً كلما طلب المستخدم قراءة أو تلاوة أو سماع أو تشغيل آية أو آيات أو سورة.',
+    `تشغيل تلاوة آية أو مجموعة آيات أو سورة من القرآن الكريم بصوت أي قارئ يطلبه المستخدم من قائمة القراء المعتمدين (${SUPPORTED_RECITERS_SUMMARY}). استخدم هذه الأداة فوراً كلما طلب المستخدم قراءة أو تلاوة أو سماع أو تشغيل آية أو آيات أو سورة لأي شيخ.`,
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -206,6 +213,11 @@ const PLAY_QURAN_RECITATION_TOOL: FunctionDeclaration = {
       toAyah: {
         type: Type.INTEGER,
         description: 'رقم آخر آية مطلوبة (مساوياً لـ fromAyah إذا طلب آية واحدة، أو نهاية المقطع المطلوب)',
+      },
+      reciter: {
+        type: Type.STRING,
+        description:
+          'اسم الشيخ أو القارئ المطلوب كما ذكره المستخدم (مثال: ناصر القطامي، ياسر الدوسري، مشاري العفاسي، ماهر المعيقلي، عبدالرحمن السديس، سعود الشريم، عبدالباسط عبدالصمد، عبدالباسط مجود، الحصري، الحصري المعلم، المنشاوي، المنشاوي مجود، المنشاوي المعلم، سعد الغامدي، أحمد العجمي، فارس عباد، أبو بكر الشاطري، هاني الرفاعي، الحذيفي، محمد أيوب، محمد جبريل، عبدالله الجهني، عبدالله بصفر، عبدالله المطرود، خالد القحطاني، صلاح بو خاطر، صلاح البدير، عبدالمحسن القاسم، الطبلاوي، مصطفى إسماعيل، محمود علي البنا، علي جابر، أحمد نعينع، محمد عبدالكريم، إبراهيم الأخضر، ياسر سلامة، أيمن سويد، خليفة الطنيجي، سهل ياسين، أكرم العلاقمي، نبيل الرفاعي، علي حجاج السويسي، عزيز عليلي، ورش إبراهيم الدوسري، ورش ياسين الجزائري، ورش عبدالباسط). اتركه فارغاً فقط إذا لم يحدد المستخدم اسم شيخ.',
       },
     },
     required: ['surahNumber', 'fromAyah'],
@@ -1571,6 +1583,40 @@ export async function askQuranAssistant(params: {
     throw new Error('المساعد الذكي معطّل حالياً من قِبل إدارة المنصة.');
   }
 
+  if (!params.image?.base64) {
+    const directRec = tryParseDirectRecitationRequest(params.prompt);
+    if (directRec) {
+      const rec = await buildQuranRecitation(directRec);
+      const rangeDesc =
+        rec.fromAyah === rec.toAyah
+          ? `الآية ${rec.fromAyah}`
+          : `الآيات ${rec.fromAyah} إلى ${rec.toAyah}`;
+      const reply = `إليكم تلاوة فضيلة ${rec.reciterName} — سورة ${rec.surahName} (${rangeDesc}):`;
+      const actionsExecuted: ExecutedAIAction[] = [
+        {
+          tool: 'play_quran_recitation',
+          label: `تلاوة ${rec.reciterName}`,
+          ok: true,
+          summary: `سورة ${rec.surahName} (${rangeDesc})`,
+        },
+      ];
+      void logAudit({
+        actorType: 'ai',
+        actorId: params.userId ?? null,
+        actorLabel: params.userLabel,
+        action: 'ai_command_executed',
+        targetType: params.userRole,
+        details: `${params.prompt.slice(0, 120)} | تلاوة مباشر: ${rec.reciterId} (${rec.surahName})`,
+      }).catch(() => undefined);
+      return {
+        reply,
+        model: 'direct-quran-recitation',
+        actionsExecuted,
+        recitation: rec,
+      };
+    }
+  }
+
   const ai = getAiClient();
   if (!ai) {
     throw new Error('خدمة الذكاء الاصطناعي غير متصلة بمفتاح API على الخادم حالياً.');
@@ -1587,7 +1633,7 @@ export async function askQuranAssistant(params: {
     : '';
 
   const recitationInstruction =
-    'عندما يطلب المستخدم قراءة أو سماع أو تلاوة أو تشغيل آية أو مجموعة آيات أو سورة من القرآن الكريم (مثل: اقرأ لي آية الكرسي، شغل سورة الملك، اقرأ من البقرة آية 285 إلى 286)، استدعِ أداة play_quran_recitation فوراً لتشغيلها بصوت الشيخ ياسر الدوسري.';
+    `عندما يطلب المستخدم (طالب أو معلم أو شيخ أو فريق عمل) قراءة أو سماع أو تلاوة أو تشغيل آية أو مجموعة آيات أو سورة من القرآن الكريم (مثل: شغل آية الكرسي بصوت ناصر القطامي، اقرأ سورة الملك بصوت ياسر الدوسري، شغل الفاتحة بصوت العفاسي أو المنشاوي أو الحصري المعلم)، استدعِ أداة play_quran_recitation فوراً ومرّر اسم القارئ في حقل reciter، وإذا لم يذكر قارئاً اتركه فارغاً ليُشغّل افتراضياً بصوت الشيخ ياسر الدوسري. القراء المتاحون في الأداة: ${SUPPORTED_RECITERS_SUMMARY}.`;
 
   const permissionRules = canExecuteSheikhCommands
     ? [
@@ -1613,9 +1659,14 @@ export async function askQuranAssistant(params: {
         .join('\n');
 
   const candidateModels = ['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const;
+  const startedAt = Date.now();
   let lastErr: unknown = null;
 
-  for (const modelName of candidateModels) {
+  for (let idx = 0; idx < candidateModels.length; idx++) {
+    const modelName = candidateModels[idx];
+    if (idx > 0 && Date.now() - startedAt > 12_000) {
+      break;
+    }
     const contents = buildAlternatingContents(params.history, params.prompt, params.image);
     const actionsExecuted: ExecutedAIAction[] = [];
     let recitationPayload: QuranRecitationPayload | null = null;
@@ -1653,10 +1704,11 @@ export async function askQuranAssistant(params: {
 
             if (toolName === 'play_quran_recitation') {
               try {
-                const rec = await buildYasserDosariRecitation({
+                const rec = await buildQuranRecitation({
                   surahNumber: Number(toolArgs.surahNumber),
                   fromAyah: Number(toolArgs.fromAyah || 1),
                   toAyah: toolArgs.toAyah !== undefined ? Number(toolArgs.toAyah) : undefined,
+                  reciter: typeof toolArgs.reciter === 'string' ? toolArgs.reciter : undefined,
                 });
                 recitationPayload = rec;
                 const rangeDesc =
@@ -1665,7 +1717,7 @@ export async function askQuranAssistant(params: {
                     : `الآيات ${rec.fromAyah} إلى ${rec.toAyah}`;
                 actionsExecuted.push({
                   tool: 'play_quran_recitation',
-                  label: 'تلاوة الشيخ ياسر الدوسري',
+                  label: `تلاوة ${rec.reciterName}`,
                   ok: true,
                   summary: `سورة ${rec.surahName} (${rangeDesc})`,
                 });
@@ -1688,7 +1740,7 @@ export async function askQuranAssistant(params: {
                 const msg = recErr instanceof Error ? recErr.message : 'تعذر تجهيز التلاوة.';
                 actionsExecuted.push({
                   tool: 'play_quran_recitation',
-                  label: 'تلاوة الشيخ ياسر الدوسري',
+                  label: 'تلاوة القرآن الكريم',
                   ok: false,
                   summary: msg,
                 });
@@ -1736,7 +1788,7 @@ export async function askQuranAssistant(params: {
               recitationPayload.fromAyah === recitationPayload.toAyah
                 ? `الآية ${recitationPayload.fromAyah}`
                 : `الآيات ${recitationPayload.fromAyah} إلى ${recitationPayload.toAyah}`;
-            reply = `إليكم تلاوة فضيلة الشيخ ياسر الدوسري — سورة ${recitationPayload.surahName} (${rangeDesc}):`;
+            reply = `إليكم تلاوة فضيلة ${recitationPayload.reciterName} — سورة ${recitationPayload.surahName} (${rangeDesc}):`;
             break;
           }
 

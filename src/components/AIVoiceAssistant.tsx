@@ -45,6 +45,7 @@ interface QuranRecitationTrack {
 }
 
 interface QuranRecitationPayload {
+  reciterId?: string;
   reciterName: string;
   surahNumber: number;
   surahName: string;
@@ -647,15 +648,16 @@ export const AIVoiceAssistant: React.FC<AIVoiceAssistantProps> = ({
 
   const quickCommands = isSheikh
     ? [
+        'اقرأ لي آية الكرسي بصوت ناصر القطامي',
         'اقرأ لي آية الكرسي بصوت ياسر الدوسري',
         'اعرض لي ملخص المنصة والطلاب والحضور اليوم',
         'اعتمد جميع المعلمين المعلقين الآن',
-        'أضف ماضي سورة يس غداً للطالب ...',
       ]
     : [
+        'اقرأ لي آية الكرسي بصوت ناصر القطامي',
         'اقرأ لي آية الكرسي بصوت ياسر الدوسري',
+        'شغّل سورة الإخلاص بصوت مشاري العفاسي',
         'اقترح خطة مراجعة يومية لجزء عمّ',
-        'ما أفضل طريقة لضبط المتشابهات أثناء التسميع؟',
       ];
 
   return (
