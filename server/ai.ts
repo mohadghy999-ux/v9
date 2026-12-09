@@ -219,6 +219,16 @@ const PLAY_QURAN_RECITATION_TOOL: FunctionDeclaration = {
         description:
           'اسم الشيخ أو القارئ المطلوب كما ذكره المستخدم (مثال: ناصر القطامي، ياسر الدوسري، مشاري العفاسي، ماهر المعيقلي، عبدالرحمن السديس، سعود الشريم، عبدالباسط عبدالصمد، عبدالباسط مجود، الحصري، الحصري المعلم، المنشاوي، المنشاوي مجود، المنشاوي المعلم، سعد الغامدي، أحمد العجمي، فارس عباد، أبو بكر الشاطري، هاني الرفاعي، الحذيفي، محمد أيوب، محمد جبريل، عبدالله الجهني، عبدالله بصفر، عبدالله المطرود، خالد القحطاني، صلاح بو خاطر، صلاح البدير، عبدالمحسن القاسم، الطبلاوي، مصطفى إسماعيل، محمود علي البنا، علي جابر، أحمد نعينع، محمد عبدالكريم، إبراهيم الأخضر، ياسر سلامة، أيمن سويد، خليفة الطنيجي، سهل ياسين، أكرم العلاقمي، نبيل الرفاعي، علي حجاج السويسي، عزيز عليلي، ورش إبراهيم الدوسري، ورش ياسين الجزائري، ورش عبدالباسط). اتركه فارغاً فقط إذا لم يحدد المستخدم اسم شيخ.',
       },
+      pauseMode: {
+        type: Type.STRING,
+        description:
+          'نمط التوقف بين الآيات المتتالية: "none" (الافتراضي دائماً: تلاوة متصلة بدون تقطيع بين الآيات)، أو "fixed" (إذا طلب المستخدم ترك مدة محددة بالثواني بين كل آية والتانية)، أو "auto_ayah" (إذا طلب المستخدم ترك الوقت الذي تحتاجه الآية ليرددها الطالب بعدها).',
+      },
+      pauseSeconds: {
+        type: Type.INTEGER,
+        description:
+          'عدد الثواني الثابت بين كل آية والتانية (من 1 إلى 60 ثانية)، ويُمرر فقط عندما يكون pauseMode مساوياً لـ "fixed".',
+      },
     },
     required: ['surahNumber', 'fromAyah'],
   },
@@ -1591,7 +1601,13 @@ export async function askQuranAssistant(params: {
         rec.fromAyah === rec.toAyah
           ? `الآية ${rec.fromAyah}`
           : `الآيات ${rec.fromAyah} إلى ${rec.toAyah}`;
-      const reply = `إليكم تلاوة فضيلة ${rec.reciterName} — سورة ${rec.surahName} (${rangeDesc}):`;
+      const pauseNote =
+        rec.pauseMode === 'fixed' && rec.pauseSeconds
+          ? ` (مع فاصل ${rec.pauseSeconds} ثوانٍ بين كل آية للترديد)`
+          : rec.pauseMode === 'auto_ayah'
+          ? ' (مع ترك مهلة مناسبة بعد كل آية حسب طولها ليرددها الطالب)'
+          : '';
+      const reply = `إليكم تلاوة فضيلة ${rec.reciterName} — سورة ${rec.surahName} (${rangeDesc})${pauseNote}:`;
       const actionsExecuted: ExecutedAIAction[] = [
         {
           tool: 'play_quran_recitation',
@@ -1633,7 +1649,7 @@ export async function askQuranAssistant(params: {
     : '';
 
   const recitationInstruction =
-    `عندما يطلب المستخدم (طالب أو معلم أو شيخ أو فريق عمل) قراءة أو سماع أو تلاوة أو تشغيل آية أو مجموعة آيات أو سورة من القرآن الكريم (مثل: شغل آية الكرسي بصوت ناصر القطامي، اقرأ سورة الملك بصوت ياسر الدوسري، شغل الفاتحة بصوت العفاسي أو المنشاوي أو الحصري المعلم)، استدعِ أداة play_quran_recitation فوراً ومرّر اسم القارئ في حقل reciter، وإذا لم يذكر قارئاً اتركه فارغاً ليُشغّل افتراضياً بصوت الشيخ ياسر الدوسري. القراء المتاحون في الأداة: ${SUPPORTED_RECITERS_SUMMARY}.`;
+    `عندما يطلب المستخدم (طالب أو معلم أو شيخ أو فريق عمل) قراءة أو سماع أو تلاوة أو تشغيل آية أو مجموعة آيات أو سورة من القرآن الكريم (مثل: شغل آية الكرسي بصوت ناصر القطامي، اقرأ سورة الملك بصوت ياسر الدوسري، شغل الفاتحة بصوت العفاسي أو المنشاوي أو الحصري المعلم)، استدعِ أداة play_quran_recitation فوراً ومرّر اسم القارئ في حقل reciter، وإذا لم يذكر قارئاً اتركه فارغاً ليُشغّل افتراضياً بصوت الشيخ ياسر الدوسري. اجعل pauseMode="none" دائماً (تلاوة متصلة بدون انقطاع بين الآيات) إلا إذا طلب المستخدم صراحةً ترك مدة محددة بالثواني بين كل آية والتانية (فعندها اجعل pauseMode="fixed" وحدد pauseSeconds) أو طلب ترك الوقت الذي تحتاجه كل آية ليرددها الطالب بعدها (فعندها اجعل pauseMode="auto_ayah"). القراء المتاحون في الأداة: ${SUPPORTED_RECITERS_SUMMARY}.`;
 
   const permissionRules = canExecuteSheikhCommands
     ? [
@@ -1709,6 +1725,8 @@ export async function askQuranAssistant(params: {
                   fromAyah: Number(toolArgs.fromAyah || 1),
                   toAyah: toolArgs.toAyah !== undefined ? Number(toolArgs.toAyah) : undefined,
                   reciter: typeof toolArgs.reciter === 'string' ? toolArgs.reciter : undefined,
+                  pauseMode: typeof toolArgs.pauseMode === 'string' ? toolArgs.pauseMode : undefined,
+                  pauseSeconds: toolArgs.pauseSeconds !== undefined ? Number(toolArgs.pauseSeconds) : undefined,
                 });
                 recitationPayload = rec;
                 const rangeDesc =
@@ -1731,6 +1749,8 @@ export async function askQuranAssistant(params: {
                       surahName: rec.surahName,
                       fromAyah: rec.fromAyah,
                       toAyah: rec.toAyah,
+                      pauseMode: rec.pauseMode,
+                      pauseSeconds: rec.pauseSeconds,
                       ayahCount: rec.tracks.length,
                     },
                   },
@@ -1788,7 +1808,13 @@ export async function askQuranAssistant(params: {
               recitationPayload.fromAyah === recitationPayload.toAyah
                 ? `الآية ${recitationPayload.fromAyah}`
                 : `الآيات ${recitationPayload.fromAyah} إلى ${recitationPayload.toAyah}`;
-            reply = `إليكم تلاوة فضيلة ${recitationPayload.reciterName} — سورة ${recitationPayload.surahName} (${rangeDesc}):`;
+            const pauseNote =
+              recitationPayload.pauseMode === 'fixed' && recitationPayload.pauseSeconds
+                ? ` (مع فاصل ${recitationPayload.pauseSeconds} ثوانٍ بين كل آية للترديد)`
+                : recitationPayload.pauseMode === 'auto_ayah'
+                ? ' (مع ترك مهلة مناسبة بعد كل آية حسب طولها ليرددها الطالب)'
+                : '';
+            reply = `إليكم تلاوة فضيلة ${recitationPayload.reciterName} — سورة ${recitationPayload.surahName} (${rangeDesc})${pauseNote}:`;
             break;
           }
 

@@ -19,6 +19,8 @@ export interface QuranRecitationTrack {
   ayahText: string | null;
 }
 
+export type RecitationPauseMode = 'none' | 'fixed' | 'auto_ayah';
+
 export interface QuranRecitationPayload {
   reciterId: string;
   reciterName: string;
@@ -26,6 +28,8 @@ export interface QuranRecitationPayload {
   surahName: string;
   fromAyah: number;
   toAyah: number;
+  pauseMode: RecitationPauseMode;
+  pauseSeconds: number | null;
   tracks: QuranRecitationTrack[];
 }
 
@@ -553,6 +557,8 @@ export async function buildQuranRecitation(params: {
   fromAyah: number;
   toAyah?: number;
   reciter?: string | null;
+  pauseMode?: RecitationPauseMode | string | null;
+  pauseSeconds?: number | null;
 }): Promise<QuranRecitationPayload> {
   const sNum = Math.trunc(Number(params.surahNumber));
   const surah = QURAN_SURAHS.find((s) => s.number === sNum);
@@ -571,6 +577,15 @@ export async function buildQuranRecitation(params: {
   // Keep playlist concise per turn (up to 30 consecutive ayahs) for smooth loading
   if (end - start + 1 > 30) {
     end = start + 29;
+  }
+
+  const rawMode = String(params.pauseMode || '').trim().toLowerCase();
+  const pauseMode: RecitationPauseMode =
+    rawMode === 'fixed' || rawMode === 'auto_ayah' ? rawMode : 'none';
+  let pauseSeconds: number | null = null;
+  if (pauseMode === 'fixed') {
+    const parsedSec = Math.round(Number(params.pauseSeconds));
+    pauseSeconds = Number.isFinite(parsedSec) && parsedSec > 0 ? Math.min(60, Math.max(1, parsedSec)) : 5;
   }
 
   const reciterMeta = resolveQuranReciter(params.reciter);
@@ -593,6 +608,8 @@ export async function buildQuranRecitation(params: {
     surahName: surah.name,
     fromAyah: start,
     toAyah: end,
+    pauseMode,
+    pauseSeconds,
     tracks,
   };
 }
@@ -620,22 +637,158 @@ function normalizeArabicDigitsAndText(input: string): string {
 
 const AMBIGUOUS_NAME_SURAHS = new Set<number>([10, 11, 12, 14, 19, 20, 31, 36, 38, 47, 50, 71]);
 
+function parseArabicNumberToken(rawToken: string | undefined, unit: string | undefined): number | null {
+  const token = (rawToken || '').trim();
+  const u = (unit || '').trim();
+  let val: number | null = null;
+
+  if (/^\d+$/.test(token)) {
+    val = Number(token);
+  } else if (token) {
+    const wordsMap: Record<string, number> = {
+      واحد: 1,
+      واحده: 1,
+      ثلاث: 3,
+      ثلاثه: 3,
+      تلات: 3,
+      تلاته: 3,
+      اربع: 4,
+      اربعه: 4,
+      خمس: 5,
+      خمسه: 5,
+      ست: 6,
+      سته: 6,
+      سبع: 7,
+      سبعه: 7,
+      ثمان: 8,
+      ثماني: 8,
+      ثمانيه: 8,
+      تمن: 8,
+      تمنيه: 8,
+      تسع: 9,
+      تسعه: 9,
+      عشر: 10,
+      عشره: 10,
+      احداشر: 11,
+      اتناشر: 12,
+      خمستاشر: 15,
+      عشرين: 20,
+      ثلاثين: 30,
+      تلاتين: 30,
+      اربعين: 40,
+      خمسين: 50,
+      نصف: 30,
+      نص: 30,
+    };
+    val = wordsMap[token] ?? null;
+  }
+
+  if (val === null && /^(?:ثانيه|ثانيه واحده)$/.test(u)) val = 1;
+  if (val === null && /^(?:ثانيتين|ثنيتين)$/.test(u)) val = 2;
+  if (val === null && /^دقيقه$/.test(u)) val = 60;
+  if (val === null && /^دقيقتين$/.test(u)) val = 60;
+  if (val === null) return null;
+
+  if (/^(?:دقيقه|دقائق|دقايق)$/.test(u) && token !== 'نصف' && token !== 'نص') {
+    val = val * 60;
+  }
+  return Math.min(60, Math.max(1, Math.round(val)));
+}
+
+export function parseArabicPauseInstruction(norm: string): {
+  pauseMode: RecitationPauseMode;
+  pauseSeconds: number | null;
+  cleanedText: string;
+} {
+  let cleaned = norm;
+  let pauseMode: RecitationPauseMode = 'none';
+  let pauseSeconds: number | null = null;
+
+  // 1. Check explicit fixed duration between ayahs
+  const fixedPatterns: RegExp[] = [
+    /(?:^|\s)(?:و\s*)?(?:سيب|اترك|خلي|انتظر|استني|وقف|اعمل|خصص|بفاصل|فاصل)?\s*(?:بين\s+كل\s+ايه(?:\s+(?:والتانيه|والاخري|والتاليه|واللي\s+بعدها|والتي\s+تليها))?\s*)?(?:(\d{1,2}|واحد|واحده|ثلاثه?|تلاته?|اربعه?|خمسه?|سته?|سبعه?|ثمان(?:يه)?|تمن(?:يه)?|تسعه?|عشره?|احداشر|اتناشر|خمستاشر|عشرين|ثلاثين|تلاتين|اربعين|خمسين|نصف|نص)\s+)?(ثانيتين|ثنيتين|ثانيه|ثواني|ثوان|دقيقتين|دقيقه|دقائق|دقايق)(?:\s+بين\s+كل\s+ايه(?:\s+(?:والتانيه|والاخري|والتاليه|واللي\s+بعدها|والتي\s+تليها))?)?(?:\s+(?:عشان|علشان|عشين|كي|حتي|ل)?\s*(?:الطالب\s+)?(?:يرددها|يردده|يردد|ترديد|للترديد))?/i,
+    /(?:^|\s)(?:و\s*)?(?:سيب|اترك|خلي|انتظر|استني|وقف|اعمل|خصص)\s+بين\s+كل\s+ايه(?:\s+(?:والتانيه|والاخري|والتاليه|واللي\s+بعدها|والتي\s+تليها))?\s*(\d{1,2})\s*(?:ث|s)?(?:\s|$)/i,
+  ];
+
+  for (const re of fixedPatterns) {
+    const m = re.exec(cleaned);
+    if (m) {
+      const unit = m[2] || (m[0].includes('دقيق') ? 'دقيقه' : 'ثواني');
+      const sec = parseArabicNumberToken(m[1], unit);
+      if (sec !== null) {
+        pauseMode = 'fixed';
+        pauseSeconds = sec;
+        cleaned = `${cleaned.slice(0, m.index)} ${cleaned.slice(m.index + m[0].length)}`.replace(/\s+/g, ' ').trim();
+        break;
+      }
+    }
+  }
+
+  // 2. Check auto ayah repetition duration ("سيب الوقت اللي الآية محتجاه عشان الطالب يرددها")
+  if (pauseMode === 'none') {
+    const betweenAyahOpt =
+      '(?:بين\\s+كل\\s+ايه(?:\\s+(?:والتانيه|والاخري|والتاليه|واللي\\s+بعدها|والتي\\s+تليها))?\\s+)?';
+    const autoPatterns: RegExp[] = [
+      new RegExp(
+        `(?:^|\\s)(?:و\\s*)?(?:سيب|اترك|خلي|انتظر|استني|اعمل|خصص)\\s+(?:لها\\s+|له\\s+|للطالب\\s+)?${betweenAyahOpt}(?:الوقت|الزمن|المده|المهله|الفاصل)?(?:\\s+اللي|\\s+الي|\\s+الذي)?(?:\\s+الايه|\\s+ايه)?\\s*(?:محتجاه|محتاجاه|تحتاجه|محتاجه|يحتاجه|المناسب(?:ه)?|علي\\s+قد\\s+(?:طول\\s+)?الايه|علي\\s+حسب\\s+(?:طول\\s+)?الايه|حسب\\s+طول\\s+الايه).*$`,
+        'i'
+      ),
+      new RegExp(
+        `(?:^|\\s)(?:و\\s*)?(?:سيب|اترك|خلي|انتظر|استني|اعمل|خصص)?\\s*${betweenAyahOpt}(?:الوقت|وقت|الزمن|زمن|المده|مده|مهله|الفاصل|فاصل)?\\s*${betweenAyahOpt}(?:عشان|علشان|عشين|كي|حتي|ل)?\\s*(?:الطالب\\s+)?(?:يرددها|يردده|يردد|يكررها|يكرر|ترديد|للترديد|تلقين).*$`,
+        'i'
+      ),
+      /(?:^|\s)(?:و\s*)?(?:مع\s+)?(?:ترديد|للترديد|تلقين|الترديد)(?:\s+(?:بعد\s+كل\s+ايه|للطالب))?(?:\s|$)/i,
+    ];
+    for (const re of autoPatterns) {
+      const m = re.exec(cleaned);
+      if (m) {
+        pauseMode = 'auto_ayah';
+        pauseSeconds = null;
+        cleaned = `${cleaned.slice(0, m.index)} ${cleaned.slice(m.index + m[0].length)}`.replace(/\s+/g, ' ').trim();
+        break;
+      }
+    }
+  }
+
+  // 3. Strip explicit continuous / no-pause phrasing cleanly
+  const noPauseRe = /(?:^|\s)(?:و\s*)?(?:بدون|من\s+غير)\s+(?:تقطيع|انقطاع|فاصل|فواصل|توقف|انتظار)|(?:^|\s)(?:متواصل|متواصله|متصل|متصله|علي\s+طول|ما\s+يقطعش|مش\s+عايزه\s+يقطع)(?=\s|$)/i;
+  const noPauseMatch = noPauseRe.exec(cleaned);
+  if (noPauseMatch) {
+    if (pauseMode === 'none') {
+      cleaned = `${cleaned.slice(0, noPauseMatch.index)} ${cleaned.slice(noPauseMatch.index + noPauseMatch[0].length)}`
+        .replace(/\s+/g, ' ')
+        .trim();
+    }
+  }
+
+  return { pauseMode, pauseSeconds, cleanedText: cleaned };
+}
+
 export function tryParseDirectRecitationRequest(prompt: string): {
   surahNumber: number;
   fromAyah: number;
   toAyah?: number;
   reciter?: string;
+  pauseMode: RecitationPauseMode;
+  pauseSeconds: number | null;
 } | null {
-  const norm = normalizeArabicDigitsAndText(prompt);
-  if (!norm || norm.length > 140) return null;
+  const rawNorm = normalizeArabicDigitsAndText(prompt);
+  if (!rawNorm || rawNorm.length > 240) return null;
 
   // Never intercept questions, explanations, tajweed rules, plans, or admin commands
   if (
-    /[?؟]/.test(norm) ||
-    /(?:^|\s)(?:ما|ماذا|ماهو|ماهي|هل|كيف|لماذا|ليه|كم|متي|اين|تفسير|فسر|شرح|اشرح|فضل|فضائل|معني|معاني|سبب|اسباب|قصه|قصص|تجويد|حكم|احكام|خطه|مراجعه|متشابهات|طالب|الطلاب|معلم|المعلمين|نقاط|حضور|غياب|ماضي|لوح|اضف|سجل|احذف|عدل|غير|اعتمد|اعدادات|تقييم|اعرض|ملخص)(?:\s|$)/.test(
-      norm
+    /[?؟]/.test(rawNorm) ||
+    /(?:^|\s)(?:ما|ماذا|ماهو|ماهي|هل|كيف|لماذا|ليه|كم|متي|اين|تفسير|فسر|شرح|اشرح|فضل|فضائل|معني|معاني|سبب|اسباب|قصه|قصص|تجويد|حكم|احكام|خطه|مراجعه|متشابهات|معلم|المعلمين|نقاط|حضور|غياب|ماضي|لوح|اضف|سجل|احذف|عدل|غير|اعتمد|اعدادات|تقييم|اعرض|ملخص)(?:\s|$)/.test(
+      rawNorm
     )
   ) {
+    return null;
+  }
+
+  const { pauseMode, pauseSeconds, cleanedText: norm } = parseArabicPauseInstruction(rawNorm);
+  if (!norm) return null;
+
+  if (/(?:^|\s)(?:طالب|الطلاب|الطالب)(?:\s|$)/.test(norm)) {
     return null;
   }
 
@@ -660,13 +813,13 @@ export function tryParseDirectRecitationRequest(prompt: string): {
 
   // Famous verse shortcuts
   if (/ايه الكرسي/.test(norm)) {
-    return { surahNumber: 2, fromAyah: 255, toAyah: 255, reciter: reciterQuery };
+    return { surahNumber: 2, fromAyah: 255, toAyah: 255, reciter: reciterQuery, pauseMode, pauseSeconds };
   }
   if (/(?:اواخر|خواتيم)\s+(?:سوره\s+)?البقره/.test(norm)) {
-    return { surahNumber: 2, fromAyah: 285, toAyah: 286, reciter: reciterQuery };
+    return { surahNumber: 2, fromAyah: 285, toAyah: 286, reciter: reciterQuery, pauseMode, pauseSeconds };
   }
   if (/(?:اول|اوائل)\s+(?:سوره\s+)?الكهف/.test(norm)) {
-    return { surahNumber: 18, fromAyah: 1, toAyah: 10, reciter: reciterQuery };
+    return { surahNumber: 18, fromAyah: 1, toAyah: 10, reciter: reciterQuery, pauseMode, pauseSeconds };
   }
 
   const surahSorted = [...QURAN_SURAHS]
@@ -711,6 +864,8 @@ export function tryParseDirectRecitationRequest(prompt: string): {
     fromAyah,
     toAyah,
     reciter: reciterQuery,
+    pauseMode,
+    pauseSeconds,
   };
 }
 

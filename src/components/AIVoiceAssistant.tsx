@@ -6,12 +6,14 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   ImagePlus,
   Loader2,
   Mic,
   Pause,
   Play,
   Send,
+  SkipForward,
   Sparkles,
   Square,
   SwitchCamera,
@@ -44,6 +46,8 @@ interface QuranRecitationTrack {
   ayahText: string | null;
 }
 
+type RecitationPauseMode = 'none' | 'fixed' | 'auto_ayah';
+
 interface QuranRecitationPayload {
   reciterId?: string;
   reciterName: string;
@@ -51,6 +55,8 @@ interface QuranRecitationPayload {
   surahName: string;
   fromAyah: number;
   toAyah: number;
+  pauseMode?: RecitationPauseMode;
+  pauseSeconds?: number | null;
   tracks: QuranRecitationTrack[];
 }
 
@@ -214,24 +220,107 @@ export const AIVoiceAssistant: React.FC<AIVoiceAssistantProps> = ({
   };
 
   const recitationAudioRef = useRef<HTMLAudioElement | null>(null);
+  const preloadedAudiosRef = useRef<Map<string, HTMLAudioElement>>(new Map());
+  const preloadedMsgIdRef = useRef<string | null>(null);
+  const recitationPauseTimerRef = useRef<number | null>(null);
   const [activeRecitation, setActiveRecitation] = useState<{
     msgId: string;
     trackIndex: number;
     isPlaying: boolean;
   } | null>(null);
+  const [recitationPause, setRecitationPause] = useState<{
+    msgId: string;
+    nextTrackIndex: number;
+    remainingSeconds: number;
+    totalSeconds: number;
+    mode: 'fixed' | 'auto_ayah';
+  } | null>(null);
+  const [recitationGapOverrides, setRecitationGapOverrides] = useState<
+    Record<string, { pauseMode: RecitationPauseMode; pauseSeconds: number }>
+  >({});
+  const recitationGapOverridesRef = useRef<
+    Record<string, { pauseMode: RecitationPauseMode; pauseSeconds: number }>
+  >({});
+
+  const clearPreloadedAudios = () => {
+    preloadedAudiosRef.current.forEach((el) => {
+      el.onended = null;
+      el.onerror = null;
+      el.pause();
+    });
+    preloadedAudiosRef.current.clear();
+    preloadedMsgIdRef.current = null;
+  };
+
+  const clearRecitationPauseTimer = () => {
+    if (recitationPauseTimerRef.current !== null) {
+      window.clearInterval(recitationPauseTimerRef.current);
+      recitationPauseTimerRef.current = null;
+    }
+    setRecitationPause(null);
+  };
+
+  const getEffectiveGapSetting = (
+    msgId: string,
+    recitation: QuranRecitationPayload
+  ): { pauseMode: RecitationPauseMode; pauseSeconds: number } => {
+    const override = recitationGapOverridesRef.current[msgId];
+    if (override) return override;
+    const mode: RecitationPauseMode =
+      recitation.pauseMode === 'fixed' || recitation.pauseMode === 'auto_ayah'
+        ? recitation.pauseMode
+        : 'none';
+    const sec =
+      typeof recitation.pauseSeconds === 'number' && Number.isFinite(recitation.pauseSeconds)
+        ? Math.min(60, Math.max(1, Math.round(recitation.pauseSeconds)))
+        : 5;
+    return { pauseMode: mode, pauseSeconds: sec };
+  };
+
+  const preloadUpcomingTracks = (msgId: string, recitation: QuranRecitationPayload, fromIdx: number) => {
+    if (preloadedMsgIdRef.current !== msgId) {
+      clearPreloadedAudios();
+      preloadedMsgIdRef.current = msgId;
+    }
+    for (let offset = 1; offset <= 2; offset++) {
+      const nextTrack = recitation.tracks[fromIdx + offset];
+      if (!nextTrack) continue;
+      if (!preloadedAudiosRef.current.has(nextTrack.audioUrl)) {
+        const pre = new Audio(nextTrack.audioUrl);
+        pre.preload = 'auto';
+        pre.load();
+        preloadedAudiosRef.current.set(nextTrack.audioUrl, pre);
+      }
+    }
+  };
+
+  const computeAutoAyahPauseSeconds = (durationSec: number, ayahText: string | null): number => {
+    const base =
+      Number.isFinite(durationSec) && durationSec > 0
+        ? durationSec
+        : Math.max(3, (ayahText?.length || 45) / 11);
+    return Math.min(60, Math.max(3, Math.round(base * 1.1 + 1.0)));
+  };
 
   const stopRecitationPlayback = () => {
+    clearRecitationPauseTimer();
     if (recitationAudioRef.current) {
+      recitationAudioRef.current.onended = null;
+      recitationAudioRef.current.onerror = null;
       recitationAudioRef.current.pause();
       recitationAudioRef.current.currentTime = 0;
       recitationAudioRef.current = null;
     }
+    clearPreloadedAudios();
     setActiveRecitation(null);
   };
 
   useEffect(() => {
     return () => {
       if (timerRef.current) window.clearInterval(timerRef.current);
+      if (recitationPauseTimerRef.current !== null) {
+        window.clearInterval(recitationPauseTimerRef.current);
+      }
       if (streamRef.current) streamRef.current.getTracks().forEach((t) => t.stop());
       stopCameraStream();
       if (audioRef.current) {
@@ -242,6 +331,7 @@ export const AIVoiceAssistant: React.FC<AIVoiceAssistantProps> = ({
         recitationAudioRef.current.pause();
         recitationAudioRef.current = null;
       }
+      clearPreloadedAudios();
     };
   }, []);
 
@@ -261,32 +351,117 @@ export const AIVoiceAssistant: React.FC<AIVoiceAssistantProps> = ({
       return;
     }
     stopAudioPlayback();
+    clearRecitationPauseTimer();
     if (recitationAudioRef.current) {
+      recitationAudioRef.current.onended = null;
+      recitationAudioRef.current.onerror = null;
       recitationAudioRef.current.pause();
       recitationAudioRef.current = null;
     }
+    if (preloadedMsgIdRef.current !== msgId) {
+      clearPreloadedAudios();
+      preloadedMsgIdRef.current = msgId;
+    }
 
-    const audio = new Audio(track.audioUrl);
+    const cached = preloadedAudiosRef.current.get(track.audioUrl);
+    const audio = cached || new Audio(track.audioUrl);
+    if (!cached) {
+      audio.preload = 'auto';
+      preloadedAudiosRef.current.set(track.audioUrl, audio);
+    } else {
+      try {
+        audio.currentTime = 0;
+      } catch {
+        // ignore if metadata not yet seekable
+      }
+    }
+
     recitationAudioRef.current = audio;
     setActiveRecitation({ msgId, trackIndex: trackIdx, isPlaying: true });
+    preloadUpcomingTracks(msgId, recitation, trackIdx);
 
     audio.onended = () => {
-      if (trackIdx + 1 < recitation.tracks.length) {
-        playRecitationTrack(msgId, recitation, trackIdx + 1);
-      } else {
+      if (trackIdx + 1 >= recitation.tracks.length) {
         setActiveRecitation({ msgId, trackIndex: 0, isPlaying: false });
+        return;
       }
+
+      const gap = getEffectiveGapSetting(msgId, recitation);
+      if (gap.pauseMode === 'none') {
+        playRecitationTrack(msgId, recitation, trackIdx + 1);
+        return;
+      }
+
+      const waitSeconds =
+        gap.pauseMode === 'fixed'
+          ? Math.min(60, Math.max(1, Math.round(gap.pauseSeconds || 5)))
+          : computeAutoAyahPauseSeconds(audio.duration, track.ayahText);
+      const pauseModeType: 'fixed' | 'auto_ayah' = gap.pauseMode;
+
+      clearRecitationPauseTimer();
+      preloadUpcomingTracks(msgId, recitation, trackIdx);
+      setActiveRecitation({ msgId, trackIndex: trackIdx, isPlaying: false });
+      setRecitationPause({
+        msgId,
+        nextTrackIndex: trackIdx + 1,
+        remainingSeconds: waitSeconds,
+        totalSeconds: waitSeconds,
+        mode: pauseModeType,
+      });
+
+      let remaining = waitSeconds;
+      recitationPauseTimerRef.current = window.setInterval(() => {
+        remaining -= 1;
+        if (remaining <= 0) {
+          clearRecitationPauseTimer();
+          playRecitationTrack(msgId, recitation, trackIdx + 1);
+        } else {
+          setRecitationPause((prev) =>
+            prev && prev.msgId === msgId ? { ...prev, remainingSeconds: remaining } : prev
+          );
+        }
+      }, 1000);
     };
+
     audio.onerror = () => {
+      clearRecitationPauseTimer();
       setLocalError('تعذر تحميل ملف التلاوة الصوتية حالياً، تأكد من اتصال الإنترنت.');
       setActiveRecitation((prev) => (prev ? { ...prev, isPlaying: false } : null));
     };
+
     audio.play().catch(() => {
       setActiveRecitation({ msgId, trackIndex: trackIdx, isPlaying: false });
     });
   };
 
+  const updateRecitationGapSetting = (
+    msgId: string,
+    recitation: QuranRecitationPayload,
+    next: { pauseMode: RecitationPauseMode; pauseSeconds: number }
+  ) => {
+    const normalized = {
+      pauseMode: next.pauseMode,
+      pauseSeconds: Math.min(60, Math.max(1, Math.round(next.pauseSeconds || 5))),
+    };
+    const updatedMap = { ...recitationGapOverridesRef.current, [msgId]: normalized };
+    recitationGapOverridesRef.current = updatedMap;
+    setRecitationGapOverrides(updatedMap);
+
+    // If user switches to gapless while a countdown pause is waiting, advance immediately
+    if (normalized.pauseMode === 'none' && recitationPause?.msgId === msgId) {
+      const nextIdx = recitationPause.nextTrackIndex;
+      clearRecitationPauseTimer();
+      playRecitationTrack(msgId, recitation, nextIdx);
+    }
+  };
+
   const toggleRecitationPlay = (msgId: string, recitation: QuranRecitationPayload) => {
+    if (recitationPause?.msgId === msgId) {
+      const nextIdx = recitationPause.nextTrackIndex;
+      clearRecitationPauseTimer();
+      playRecitationTrack(msgId, recitation, nextIdx);
+      return;
+    }
     if (activeRecitation?.msgId === msgId && recitationAudioRef.current) {
       if (activeRecitation.isPlaying) {
         recitationAudioRef.current.pause();
@@ -831,6 +1006,16 @@ export const AIVoiceAssistant: React.FC<AIVoiceAssistantProps> = ({
                 const currentIdx = isMsgActive ? activeRecitation.trackIndex : 0;
                 const isPlaying = isMsgActive && activeRecitation.isPlaying;
                 const currentTrack = rec.tracks[currentIdx] || rec.tracks[0];
+                const effectiveGap = recitationGapOverrides[m.id] || {
+                  pauseMode:
+                    rec.pauseMode === 'fixed' || rec.pauseMode === 'auto_ayah' ? rec.pauseMode : 'none',
+                  pauseSeconds:
+                    typeof rec.pauseSeconds === 'number' && rec.pauseSeconds > 0
+                      ? Math.min(60, Math.max(1, Math.round(rec.pauseSeconds)))
+                      : 5,
+                };
+                const activePause = recitationPause?.msgId === m.id ? recitationPause : null;
+
                 return (
                   <div className="mt-3 rounded-2xl border border-emerald-200 bg-emerald-50/70 p-3.5 space-y-2.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -842,7 +1027,7 @@ export const AIVoiceAssistant: React.FC<AIVoiceAssistantProps> = ({
                           <div className="text-xs font-extrabold text-emerald-950">
                             {rec.reciterName} — سورة {rec.surahName}
                           </div>
-                          <div className="text-[11px] font-semibold text-emerald-700">
+                          <div className="text-[11px] font-semibold text-emerald-700 tabular-nums">
                             {rec.tracks.length === 1
                               ? `الآية ${rec.fromAyah}`
                               : `الآية ${currentTrack.ayahNumber} (من ${rec.fromAyah} إلى ${rec.toAyah})`}
@@ -864,11 +1049,15 @@ export const AIVoiceAssistant: React.FC<AIVoiceAssistantProps> = ({
                         <button
                           type="button"
                           onClick={() => toggleRecitationPlay(m.id, rec)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-emerald-800 cursor-pointer"
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-emerald-800 whitespace-nowrap shrink-0 cursor-pointer"
                         >
                           {isPlaying ? (
                             <>
                               <Pause className="h-3.5 w-3.5 fill-current" /> إيقاف مؤقت
+                            </>
+                          ) : activePause ? (
+                            <>
+                              <SkipForward className="h-3.5 w-3.5" /> الآية التالية
                             </>
                           ) : (
                             <>
@@ -892,12 +1081,123 @@ export const AIVoiceAssistant: React.FC<AIVoiceAssistantProps> = ({
                       </div>
                     </div>
 
+                    {activePause && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-900">
+                        <div className="flex items-center gap-1.5 tabular-nums">
+                          <Clock className="h-3.5 w-3.5 text-amber-700 shrink-0" />
+                          <span>
+                            {activePause.mode === 'auto_ayah'
+                              ? 'مهلة الترديد حسب طول الآية'
+                              : 'فاصل الترديد بين الآيات'}
+                            : متبقي {activePause.remainingSeconds} ثانية قبل الآية{' '}
+                            {rec.tracks[activePause.nextTrackIndex]?.ayahNumber}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => playRecitationTrack(m.id, rec, activePause.nextTrackIndex)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-amber-700 whitespace-nowrap shrink-0 cursor-pointer"
+                        >
+                          <SkipForward className="h-3 w-3" /> الانتقال للآية التالية
+                        </button>
+                      </div>
+                    )}
+
                     {currentTrack?.ayahText && (
                       <div className="rounded-xl border border-emerald-200/80 bg-white px-3.5 py-2.5 text-sm sm:text-base leading-loose font-serif text-slate-900">
                         ﴿ {currentTrack.ayahText} ﴾{' '}
                         <span className="text-xs font-sans font-bold text-emerald-700">
                           [{rec.surahName}: {currentTrack.ayahNumber}]
                         </span>
+                      </div>
+                    )}
+
+                    {rec.tracks.length > 1 && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-200/80 bg-white/80 px-2.5 py-1.5">
+                        <span className="text-[11px] font-bold text-emerald-900">الفاصل بين الآيات:</span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateRecitationGapSetting(m.id, rec, {
+                                pauseMode: 'none',
+                                pauseSeconds: effectiveGap.pauseSeconds,
+                              })
+                            }
+                            className={`rounded-lg px-2 py-1 text-[11px] font-bold transition whitespace-nowrap shrink-0 cursor-pointer ${
+                              effectiveGap.pauseMode === 'none'
+                                ? 'bg-emerald-700 text-white'
+                                : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                            }`}
+                          >
+                            متصل بلا تقطيع
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateRecitationGapSetting(m.id, rec, {
+                                pauseMode: 'fixed',
+                                pauseSeconds: effectiveGap.pauseSeconds,
+                              })
+                            }
+                            className={`rounded-lg px-2 py-1 text-[11px] font-bold transition whitespace-nowrap shrink-0 cursor-pointer ${
+                              effectiveGap.pauseMode === 'fixed'
+                                ? 'bg-emerald-700 text-white'
+                                : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                            }`}
+                          >
+                            فاصل محدد ({effectiveGap.pauseSeconds}ث)
+                          </button>
+                          {effectiveGap.pauseMode === 'fixed' && (
+                            <div className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-white px-1 py-0.5 tabular-nums">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateRecitationGapSetting(m.id, rec, {
+                                    pauseMode: 'fixed',
+                                    pauseSeconds: Math.max(1, effectiveGap.pauseSeconds - 1),
+                                  })
+                                }
+                                title="تقليل ثانية"
+                                className="px-1.5 text-xs font-extrabold text-emerald-800 hover:bg-emerald-50 rounded cursor-pointer"
+                              >
+                                -
+                              </button>
+                              <span className="text-[11px] font-bold text-emerald-900 min-w-7 text-center">
+                                {effectiveGap.pauseSeconds}ث
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  updateRecitationGapSetting(m.id, rec, {
+                                    pauseMode: 'fixed',
+                                    pauseSeconds: Math.min(60, effectiveGap.pauseSeconds + 1),
+                                  })
+                                }
+                                title="زيادة ثانية"
+                                className="px-1.5 text-xs font-extrabold text-emerald-800 hover:bg-emerald-50 rounded cursor-pointer"
+                              >
+                                +
+                              </button>
+                            </div>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateRecitationGapSetting(m.id, rec, {
+                                pauseMode: 'auto_ayah',
+                                pauseSeconds: effectiveGap.pauseSeconds,
+                              })
+                            }
+                            className={`rounded-lg px-2 py-1 text-[11px] font-bold transition whitespace-nowrap shrink-0 cursor-pointer ${
+                              effectiveGap.pauseMode === 'auto_ayah'
+                                ? 'bg-emerald-700 text-white'
+                                : 'bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
+                            }`}
+                          >
+                            مهلة ترديد حسب الآية
+                          </button>
+                        </div>
                       </div>
                     )}
 
