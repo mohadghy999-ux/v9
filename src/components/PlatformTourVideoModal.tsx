@@ -2016,7 +2016,7 @@ function drawAICursor(
   ctx.restore();
 }
 
-function renderVideoFrame(
+export function renderVideoFrame(
   ctx: CanvasRenderingContext2D,
   script: PlatformTourScript,
   sceneIndex: number,

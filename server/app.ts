@@ -27,46 +27,105 @@ const PRIVATE_GUIDE_VIDEO_PATH = path.resolve(
   '.aistudio/artifacts/brain/f07abbcd-b2a5-4d75-bd48-24c812381d75/student_and_parent_guide.mp4'
 );
 
+const FULL_PLATFORM_GUIDE_PATHS = [
+  path.resolve(process.cwd(), '.aistudio/artifacts/brain/a7e1cf7a-1b8c-4481-afe1-d36f429c285f/platform_all_features_guide.mp4'),
+  path.resolve(process.cwd(), 'public/platform-all-features-guide.mp4'),
+];
+
+function resolveFullGuideVideoPath(): string | null {
+  for (const p of FULL_PLATFORM_GUIDE_PATHS) {
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function streamMp4File(req: Request, res: Response, filePath: string, downloadFilename: string) {
+  if (!fs.existsSync(filePath)) {
+    res.status(404).send('Video not found');
+    return;
+  }
+  const stat = fs.statSync(filePath);
+  const fileSize = stat.size;
+  const isDownload = req.query.download === '1';
+  if (isDownload) {
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadFilename}"`);
+  }
+  res.setHeader('Content-Type', 'video/mp4');
+  res.setHeader('Accept-Ranges', 'bytes');
+
+  const range = req.headers.range;
+  if (range) {
+    const parts = range.replace(/bytes=/, '').split('-');
+    const start = parseInt(parts[0], 10);
+    const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+    if (Number.isNaN(start) || start >= fileSize || end >= fileSize || start > end) {
+      res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+      return;
+    }
+    const chunkSize = end - start + 1;
+    res.writeHead(206, {
+      'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+      'Content-Length': chunkSize,
+    });
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+    return;
+  }
+
+  res.writeHead(200, { 'Content-Length': fileSize });
+  fs.createReadStream(filePath).pipe(res);
+}
+
 export function createApiApp(): Express {
   const app = express();
   app.set('trust proxy', true);
   app.use(compression({ threshold: 1024 }));
   app.use(express.json({ limit: '10mb' }));
 
-  app.get('/api/private-guide-video', (req, res) => {
-    if (!fs.existsSync(PRIVATE_GUIDE_VIDEO_PATH)) {
+  app.get('/api/platform-guide-video', (req, res) => {
+    const p = resolveFullGuideVideoPath();
+    if (!p) {
       res.status(404).send('Video not found');
       return;
     }
-    const stat = fs.statSync(PRIVATE_GUIDE_VIDEO_PATH);
-    const fileSize = stat.size;
-    const isDownload = req.query.download === '1';
-    if (isDownload) {
-      res.setHeader('Content-Disposition', 'attachment; filename="student_and_parent_guide.mp4"');
-    }
-    res.setHeader('Content-Type', 'video/mp4');
-    res.setHeader('Accept-Ranges', 'bytes');
+    streamMp4File(req, res, p, 'platform_all_features_guide.mp4');
+  });
 
-    const range = req.headers.range;
-    if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
-      if (Number.isNaN(start) || start >= fileSize || end >= fileSize || start > end) {
-        res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
-        return;
-      }
-      const chunkSize = end - start + 1;
-      res.writeHead(206, {
-        'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-        'Content-Length': chunkSize,
-      });
-      fs.createReadStream(PRIVATE_GUIDE_VIDEO_PATH, { start, end }).pipe(res);
-      return;
-    }
+  app.get('/api/platform-guide-player', (_req, res) => {
+    const p = resolveFullGuideVideoPath();
+    const sizeMb = p && fs.existsSync(p) ? (fs.statSync(p).size / (1024 * 1024)).toFixed(1) : '—';
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(`<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>الفيديو الشامل لجميع مميزات المنصة — 12 مشهداً</title>
+  <style>
+    body{margin:0;background:#0F172A;color:#F8FAFC;font-family:system-ui,-apple-system,sans-serif;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:20px;box-sizing:border-box;}
+    .wrap{width:100%;max-width:980px;background:#1E293B;border:1px solid #334155;border-radius:20px;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,0.45);}
+    h1{margin:0 0 8px;font-size:20px;font-weight:800;}
+    p{margin:0 0 16px;font-size:13.5px;color:#CBD5E1;line-height:1.6;}
+    video{width:100%;border-radius:14px;background:#000;outline:none;max-height:74vh;}
+    .actions{margin-top:16px;display:flex;flex-wrap:wrap;gap:12px;align-items:center;}
+    .btn{display:inline-flex;align-items:center;gap:8px;background:#059669;color:#fff;text-decoration:none;font-weight:800;font-size:14px;padding:11px 20px;border-radius:12px;}
+    .btn:hover{background:#047857;}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>الدليل التفاعلي الشامل لجميع مميزات منصة الشيخ عمارة السعدني رحمه الله</h1>
+    <p>فيديو عالي الدقة يغطي الـ 12 شاشة وميزة: دخول الصلاحيات، الإدارة السريعة، التسميع، 49 قارئاً للتلاوة وأوضاع الترديد، التنفيذ الفوري بالذكاء الاصطناعي والكاميرا، لوحة الشرف وتليجرام، وأدوات فريق التطوير.</p>
+    <video controls playsinline preload="metadata" src="/api/platform-guide-video"></video>
+    <div class="actions">
+      <a class="btn" href="/api/platform-guide-video?download=1" download="platform_all_features_guide.mp4">⬇️ تحميل الفيديو الكامل (MP4 - ${sizeMb} MB)</a>
+    </div>
+  </div>
+</body>
+</html>`);
+  });
 
-    res.writeHead(200, { 'Content-Length': fileSize });
-    fs.createReadStream(PRIVATE_GUIDE_VIDEO_PATH).pipe(res);
+  app.get('/api/private-guide-video', (req, res) => {
+    streamMp4File(req, res, PRIVATE_GUIDE_VIDEO_PATH, 'student_and_parent_guide.mp4');
   });
 
   app.get('/api/private-guide-player', (_req, res) => {
