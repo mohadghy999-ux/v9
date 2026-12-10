@@ -369,7 +369,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 setAutoDownloadTour(false);
                 setShowTourVideo(true);
               }}
-              className="inline-flex items-center gap-1.5 rounded-full bg-sky-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-sky-700 whitespace-nowrap shrink-0 cursor-pointer"
+              className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-gradient-to-l from-[#00A8E8] to-[#0086BA] px-3.5 py-2 text-xs font-bold text-white shadow-[0_6px_16px_-4px_rgba(0,168,232,0.42)] transition hover:brightness-105 whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Film className="h-3.5 w-3.5" />
               فيديو شرح المنصة (AI)
@@ -382,7 +382,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   setError(null);
                   setMode(mode === 'login' ? 'register' : 'login');
                 }}
-                className="inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-bold text-slate-700 shadow-[0_4px_16px_rgba(15,23,42,0.06)] transition hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-bold text-slate-700 shadow-[0_4px_16px_rgba(15,23,42,0.06)] transition hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
               >
                 <Sparkles className="h-3.5 w-3.5 text-amber-500" />
                 {mode === 'login' ? 'ما عنديش حساب' : 'عندي حساب بالفعل'}
@@ -394,11 +394,11 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
       {/* Centered Calm White Authentication Card */}
       <main className="flex flex-1 flex-col items-center justify-center px-4 pb-12 pt-2">
-        <div className="w-full max-w-[440px] rounded-[28px] bg-white p-7 sm:p-8 shadow-[0_14px_48px_-12px_rgba(15,23,42,0.08)] border border-white">
+        <div className="animate-fade-slide-up el-card-hover w-full max-w-[440px] rounded-[28px] bg-white p-7 sm:p-8 shadow-[0_14px_48px_-12px_rgba(15,23,42,0.08)] border border-slate-100">
           {/* Top Centered Soft Pastel Icon Badge */}
           <div className="flex flex-col items-center text-center">
             {selectedRole === 'sheikh' ? (
-              <div className="mb-4 h-16 w-16 overflow-hidden rounded-full border-2 border-emerald-200 bg-emerald-50 shadow-xs">
+              <div className="animate-float-slow mb-4 h-16 w-16 overflow-hidden rounded-full border-2 border-emerald-200 bg-emerald-50 shadow-xs">
                 <img
                   src="/assets/aistudio/image_6d330e7c.png"
                   alt="الشيخ محمد عمارة السعدني"
@@ -407,7 +407,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 />
               </div>
             ) : (
-              <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#E1F4FD] text-[#0096D6]">
+              <div className="animate-float-slow mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-[#E1F4FD] text-[#0096D6] shadow-xs">
                 {selectedRole === 'team' ? (
                   <ShieldCheck className="h-7 w-7" />
                 ) : selectedRole === 'teacher' ? (
@@ -453,7 +453,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   return (
                     <div
                       key={`${acc.role}-${acc.id}`}
-                      className="flex items-center gap-2 rounded-xl border border-emerald-100 bg-white p-2 transition hover:border-emerald-400"
+                      className="el-card-hover flex items-center gap-2 rounded-xl border border-emerald-100 bg-white p-2 transition hover:border-emerald-400"
                     >
                       <button
                         type="button"
@@ -556,10 +556,10 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => selectRoleTab(tab.id)}
-                className={`rounded-xl py-2 px-1 text-[11px] sm:text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
+                className={`el-btn-press rounded-xl py-2 px-1 text-[11px] sm:text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
                   selectedRole === tab.id
-                    ? 'bg-white text-[#0096D6] shadow-xs'
-                    : 'text-slate-500 hover:text-slate-800'
+                    ? 'bg-gradient-to-l from-[#00A8E8] to-[#0086BA] text-white shadow-[0_6px_14px_-4px_rgba(0,168,232,0.42)]'
+                    : 'text-slate-500 hover:bg-white/70 hover:text-slate-800'
                 }`}
               >
                 {tab.label}
@@ -791,7 +791,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   <button
                     type="submit"
                     disabled={loading}
-                    className="w-full rounded-xl bg-[#00A8E8] py-3 text-sm font-bold text-white shadow-xs transition hover:bg-[#0094CD] disabled:opacity-50 cursor-pointer"
+                    className="el-btn-press w-full rounded-xl bg-gradient-to-l from-[#00A8E8] to-[#0086BA] py-3 text-sm font-bold text-white shadow-[0_10px_22px_-8px_rgba(0,168,232,0.5)] transition hover:brightness-105 disabled:opacity-50 cursor-pointer"
                   >
                     {loading ? 'جاري التنفيذ...' : mode === 'login' ? 'دخول' : 'تسجيل وتفعيل فوري'}
                   </button>
@@ -960,7 +960,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                   <button
                     type="submit"
                     disabled={loading}
-                    className="w-full rounded-xl bg-[#00A8E8] py-3 text-sm font-bold text-white shadow-xs transition hover:bg-[#0094CD] disabled:opacity-50 cursor-pointer"
+                    className="el-btn-press w-full rounded-xl bg-gradient-to-l from-[#00A8E8] to-[#0086BA] py-3 text-sm font-bold text-white shadow-[0_10px_22px_-8px_rgba(0,168,232,0.5)] transition hover:brightness-105 disabled:opacity-50 cursor-pointer"
                   >
                     {loading ? 'جاري التنفيذ...' : mode === 'login' ? 'دخول' : 'إرسال طلب التسجيل'}
                   </button>
@@ -1058,7 +1058,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full rounded-xl bg-[#00A8E8] py-3 text-sm font-bold text-white shadow-xs transition hover:bg-[#0094CD] disabled:opacity-50 cursor-pointer"
+                className="el-btn-press w-full rounded-xl bg-gradient-to-l from-[#00A8E8] to-[#0086BA] py-3 text-sm font-bold text-white shadow-[0_10px_22px_-8px_rgba(0,168,232,0.5)] transition hover:brightness-105 disabled:opacity-50 cursor-pointer"
               >
                 {loading
                   ? 'جاري التحقق...'
@@ -1095,7 +1095,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
               <button
                 type="submit"
                 disabled={loading || !bootstrap.teamAccessEnabled}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-[#00A8E8] py-3 text-sm font-bold text-white shadow-xs transition hover:bg-[#0094CD] disabled:opacity-50 cursor-pointer"
+                className="el-btn-press flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-l from-[#00A8E8] to-[#0086BA] py-3 text-sm font-bold text-white shadow-[0_10px_22px_-8px_rgba(0,168,232,0.5)] transition hover:brightness-105 disabled:opacity-50 cursor-pointer"
               >
                 <Lock className="h-4 w-4" />
                 {loading ? 'جاري التحقق...' : 'دخول فريق العمل وحفظه على الجهاز'}
@@ -1125,9 +1125,9 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
           )}
         </div>
 
-        <div className="mt-5 flex w-full max-w-[440px] flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl border border-sky-200 bg-white/95 px-4 py-3.5 text-right shadow-sm">
+        <div className="animate-fade-slide-up el-card-hover el-stagger-1 mt-5 flex w-full max-w-[440px] flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-[24px] border border-sky-200/80 bg-white/95 px-4 py-3.5 text-right shadow-[0_10px_28px_-14px_rgba(15,23,42,0.1)]">
           <div className="flex items-center gap-3 min-w-0">
-            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-600 text-white">
+            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-l from-[#00A8E8] to-[#0086BA] text-white shadow-xs">
               <Film className="h-5 w-5" />
             </span>
             <div className="min-w-0">
@@ -1146,7 +1146,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 setAutoDownloadTour(false);
                 setShowTourVideo(true);
               }}
-              className="rounded-xl bg-sky-100 px-3 py-2 text-xs font-bold text-sky-800 hover:bg-sky-200 whitespace-nowrap cursor-pointer"
+              className="el-btn-press rounded-xl bg-sky-100 px-3 py-2 text-xs font-bold text-sky-800 hover:bg-sky-200 whitespace-nowrap cursor-pointer"
             >
               تشغيل
             </button>
@@ -1156,7 +1156,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                 setAutoDownloadTour(true);
                 setShowTourVideo(true);
               }}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700 whitespace-nowrap cursor-pointer"
+              className="el-btn-press inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700 whitespace-nowrap cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" />
               تحميل على الكمبيوتر
@@ -1166,7 +1166,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
         {/* Platform Features Bento Section */}
         <section
           aria-labelledby="platform-features-heading"
-          className="mt-10 w-full max-w-5xl border-t border-slate-200/70 pt-8"
+          className="animate-fade-slide-up el-stagger-2 mt-10 w-full max-w-5xl border-t border-slate-200/70 pt-8"
         >
           <div className="mb-6 flex flex-col gap-1.5 text-center sm:text-right">
             <h2
@@ -1183,15 +1183,15 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
 
           <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
             {/* Block 01 */}
-            <div className="md:col-span-7 rounded-2xl border border-slate-200/80 bg-white p-6 flex flex-col justify-between gap-4">
+            <div className="el-card-hover md:col-span-7 rounded-[24px] border border-slate-200/80 border-r-4 border-r-[#A63A79] bg-white p-6 flex flex-col justify-between gap-4">
               <div className="flex items-start justify-between gap-4">
                 <div className="space-y-1.5">
-                  <div className="text-xs font-bold text-[#0086BA] font-mono-num">01. الحلقات والماضي واللوح</div>
+                  <div className="text-xs font-bold text-[#A63A79] font-mono-num">01. الحلقات والماضي واللوح</div>
                   <h3 className="text-base sm:text-lg font-extrabold text-slate-900">
                     متابعة التسميع اليومي للخاتم وغير الخاتم
                   </h3>
                 </div>
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#E1F4FD] text-[#0096D6]">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#FDF2F8] text-[#A63A79]">
                   <BookOpen className="h-5 w-5" />
                 </div>
               </div>
@@ -1208,7 +1208,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             </div>
 
             {/* Block 02 */}
-            <div className="md:col-span-5 rounded-2xl border border-sky-200/80 bg-sky-50/40 p-6 flex flex-col justify-between gap-4">
+            <div className="el-card-hover md:col-span-5 rounded-[24px] border border-sky-200/80 border-r-4 border-r-[#00A8E8] bg-sky-50/40 p-6 flex flex-col justify-between gap-4">
               <div className="flex items-start justify-between gap-4">
                 <div className="space-y-1.5">
                   <div className="text-xs font-bold text-[#0086BA] font-mono-num">02. ربط بوت تليجرام التلقائي</div>
@@ -1231,7 +1231,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             </div>
 
             {/* Block 03 */}
-            <div className="md:col-span-4 rounded-2xl border border-slate-200/80 bg-white p-5 flex flex-col justify-between gap-3">
+            <div className="el-card-hover md:col-span-4 rounded-[24px] border border-slate-200/80 border-r-4 border-r-[#F59E0B] bg-white p-5 flex flex-col justify-between gap-3">
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <div className="text-xs font-bold text-amber-700 font-mono-num">03. النقاط والمكافآت</div>
@@ -1247,7 +1247,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             </div>
 
             {/* Block 04 */}
-            <div className="md:col-span-4 rounded-2xl border border-slate-200/80 bg-white p-5 flex flex-col justify-between gap-3">
+            <div className="el-card-hover md:col-span-4 rounded-[24px] border border-slate-200/80 border-r-4 border-r-[#00A8E8] bg-white p-5 flex flex-col justify-between gap-3">
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <div className="text-xs font-bold text-[#0086BA] font-mono-num">04. المساعد الذكي</div>
@@ -1263,7 +1263,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             </div>
 
             {/* Block 05 */}
-            <div className="md:col-span-4 rounded-2xl border border-slate-200/80 bg-white p-5 flex flex-col justify-between gap-3">
+            <div className="el-card-hover md:col-span-4 rounded-[24px] border border-slate-200/80 border-r-4 border-r-[#8B5CF6] bg-white p-5 flex flex-col justify-between gap-3">
               <div className="flex items-start justify-between gap-3">
                 <div>
                   <div className="text-xs font-bold text-violet-700 font-mono-num">05. تعدد الحسابات</div>
@@ -1279,7 +1279,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
             </div>
 
             {/* Block 06 */}
-            <div className="md:col-span-12 rounded-2xl border border-slate-200/80 bg-white p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
+            <div className="el-card-hover md:col-span-12 rounded-[24px] border border-slate-200/80 bg-white p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-5">
               <div className="flex items-start gap-3.5 max-w-2xl">
                 <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
                   <Trophy className="h-5 w-5" />
@@ -1304,7 +1304,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     selectRoleTab('student');
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
-                  className="rounded-xl bg-[#00A8E8] px-4 py-2 text-xs font-bold text-white hover:bg-[#0094CD] whitespace-nowrap shrink-0 cursor-pointer"
+                  className="el-btn-press rounded-xl bg-gradient-to-l from-[#00A8E8] to-[#0086BA] px-4 py-2 text-xs font-bold text-white hover:brightness-105 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   بوابة الطالب
                 </button>
@@ -1314,7 +1314,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     selectRoleTab('teacher');
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
-                  className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="el-btn-press rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   بوابة المعلم
                 </button>
@@ -1324,7 +1324,7 @@ export const AuthPortal: React.FC<AuthPortalProps> = ({
                     selectRoleTab('sheikh');
                     window.scrollTo({ top: 0, behavior: 'smooth' });
                   }}
-                  className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+                  className="el-btn-press rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   بوابة الشيخ
                 </button>

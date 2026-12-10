@@ -639,8 +639,11 @@ const SQLITE_SCHEMA_SQL = `
     title TEXT NOT NULL,
     description TEXT,
     image_url TEXT,
+    images_json TEXT,
     points_cost INTEGER NOT NULL CHECK (points_cost > 0),
     stock INTEGER NOT NULL DEFAULT 10,
+    max_chances_per_student INTEGER NOT NULL DEFAULT 3,
+    total_chances_limit INTEGER,
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
   );
@@ -656,6 +659,21 @@ const SQLITE_SCHEMA_SQL = `
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS reward_winners (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    reward_id INTEGER NOT NULL REFERENCES rewards(id) ON DELETE CASCADE,
+    student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    student_name TEXT NOT NULL,
+    student_code TEXT,
+    reward_title TEXT NOT NULL,
+    chances_count INTEGER NOT NULL DEFAULT 1,
+    total_pool_chances INTEGER NOT NULL DEFAULT 1,
+    drawn_by TEXT NOT NULL,
+    drawn_at TEXT NOT NULL,
+    UNIQUE(reward_id, student_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_reward_winners_reward ON reward_winners(reward_id, drawn_at DESC);
 
   CREATE TABLE IF NOT EXISTS notifications (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -749,6 +767,7 @@ const SQLITE_SCHEMA_SQL = `
     ai_allow_admin_operations INTEGER NOT NULL DEFAULT 0,
     ai_system_rules TEXT NOT NULL,
     maintenance_mode INTEGER NOT NULL DEFAULT 0,
+    rewards_challenge_end_at TEXT,
     updated_at TEXT NOT NULL
   );
 
@@ -1091,8 +1110,11 @@ const POSTGRES_SCHEMA_SQL = `
     title TEXT NOT NULL,
     description TEXT,
     image_url TEXT,
+    images_json TEXT,
     points_cost INTEGER NOT NULL CHECK (points_cost > 0),
     stock INTEGER NOT NULL DEFAULT 10,
+    max_chances_per_student INTEGER NOT NULL DEFAULT 3,
+    total_chances_limit INTEGER,
     is_active INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL
   );
@@ -1108,6 +1130,21 @@ const POSTGRES_SCHEMA_SQL = `
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS reward_winners (
+    id SERIAL PRIMARY KEY,
+    reward_id INTEGER NOT NULL REFERENCES rewards(id) ON DELETE CASCADE,
+    student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    student_name TEXT NOT NULL,
+    student_code TEXT,
+    reward_title TEXT NOT NULL,
+    chances_count INTEGER NOT NULL DEFAULT 1,
+    total_pool_chances INTEGER NOT NULL DEFAULT 1,
+    drawn_by TEXT NOT NULL,
+    drawn_at TEXT NOT NULL,
+    UNIQUE(reward_id, student_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_reward_winners_reward ON reward_winners(reward_id, drawn_at DESC);
 
   CREATE TABLE IF NOT EXISTS notifications (
     id SERIAL PRIMARY KEY,
@@ -1201,6 +1238,7 @@ const POSTGRES_SCHEMA_SQL = `
     ai_allow_admin_operations INTEGER NOT NULL DEFAULT 0,
     ai_system_rules TEXT NOT NULL,
     maintenance_mode INTEGER NOT NULL DEFAULT 0,
+    rewards_challenge_end_at TEXT,
     updated_at TEXT NOT NULL
   );
 
@@ -1313,6 +1351,10 @@ export async function initDatabase(): Promise<void> {
         ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_username TEXT;
         ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_linked_at TEXT;
         ALTER TABLE rewards ADD COLUMN IF NOT EXISTS image_url TEXT;
+        ALTER TABLE rewards ADD COLUMN IF NOT EXISTS images_json TEXT;
+        ALTER TABLE rewards ADD COLUMN IF NOT EXISTS max_chances_per_student INTEGER NOT NULL DEFAULT 3;
+        ALTER TABLE rewards ADD COLUMN IF NOT EXISTS total_chances_limit INTEGER;
+        ALTER TABLE platform_settings ADD COLUMN IF NOT EXISTS rewards_challenge_end_at TEXT;
         ALTER TABLE student_device_profiles ADD COLUMN IF NOT EXISTS team_linked INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE student_device_profiles ADD COLUMN IF NOT EXISTS team_linked_at TEXT;
         ALTER TABLE student_device_profiles ADD COLUMN IF NOT EXISTS team_last_switched_at TEXT;
@@ -1432,6 +1474,10 @@ export async function initDatabase(): Promise<void> {
         now
       );
       await pgClient.run(
+        'UPDATE platform_settings SET rewards_challenge_end_at = ? WHERE id = 1 AND rewards_challenge_end_at IS NULL',
+        new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString()
+      );
+      await pgClient.run(
         `INSERT INTO whatsapp_settings (
           id, connection_mode, daily_absence_enabled, daily_absence_hour, daily_absence_minute,
           weekly_reports_enabled, weekly_reports_day, weekly_reports_hour, telegram_enabled, updated_at
@@ -1483,6 +1529,19 @@ export async function initDatabase(): Promise<void> {
   const rewardCols = await db.all<{ name: string }>(`PRAGMA table_info(rewards)`);
   if (!rewardCols.some((c) => c.name === 'image_url')) {
     await db.exec(`ALTER TABLE rewards ADD COLUMN image_url TEXT;`);
+  }
+  if (!rewardCols.some((c) => c.name === 'images_json')) {
+    await db.exec(`ALTER TABLE rewards ADD COLUMN images_json TEXT;`);
+  }
+  if (!rewardCols.some((c) => c.name === 'max_chances_per_student')) {
+    await db.exec(`ALTER TABLE rewards ADD COLUMN max_chances_per_student INTEGER NOT NULL DEFAULT 3;`);
+  }
+  if (!rewardCols.some((c) => c.name === 'total_chances_limit')) {
+    await db.exec(`ALTER TABLE rewards ADD COLUMN total_chances_limit INTEGER;`);
+  }
+  const psCols = await db.all<{ name: string }>(`PRAGMA table_info(platform_settings)`);
+  if (!psCols.some((c) => c.name === 'rewards_challenge_end_at')) {
+    await db.exec(`ALTER TABLE platform_settings ADD COLUMN rewards_challenge_end_at TEXT;`);
   }
   const deviceProfileCols = await db.all<{ name: string }>(`PRAGMA table_info(student_device_profiles)`);
   if (!deviceProfileCols.some((c) => c.name === 'team_linked')) {
@@ -1678,6 +1737,10 @@ export async function initDatabase(): Promise<void> {
       await db.run('UPDATE platform_settings SET auto_absence_enabled = 0, updated_at = ? WHERE id = 1', now);
     }
   }
+  await db.run(
+    'UPDATE platform_settings SET rewards_challenge_end_at = ? WHERE id = 1 AND rewards_challenge_end_at IS NULL',
+    new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString()
+  );
 
   const existingWa = await db.get<{
     id: number;

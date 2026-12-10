@@ -79,7 +79,7 @@ export function createApiApp(): Express {
   const app = express();
   app.set('trust proxy', true);
   app.use(compression({ threshold: 1024 }));
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   app.get('/api/platform-guide-video', (req, res) => {
     const p = resolveFullGuideVideoPath();

@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   ArrowLeftRight,
@@ -7,23 +7,31 @@ import {
   BookOpen,
   CalendarCheck,
   Check,
+  ChevronLeft,
+  ChevronRight,
+  Coins,
   Copy,
+  Crown,
   ExternalLink,
   Film,
   Flame,
   Gift,
+  Hourglass,
+  Image as ImageIcon,
   LifeBuoy,
   LogOut,
   Menu,
   Send,
   ShieldAlert,
   Sparkles,
+  Target,
   Trophy,
   UserCog,
   UserPlus,
   Users,
   X,
   Zap,
+  ZoomIn,
 } from 'lucide-react';
 import { apiRequest, formatArabicDate, formatArabicDateTime } from '../lib/api';
 import type { AuthSession, AuthUser, DeviceAccount, PointsSummary, StudentWird } from '../types';
@@ -138,13 +146,36 @@ interface StudentDashboardPayload {
     status: string;
     created_by_label: string;
   }>;
+  rewardsChallengeEndAt?: string | null;
   rewards: Array<{
     id: number;
     title: string;
     description: string;
     image_url?: string | null;
+    images?: string[];
     points_cost: number;
     stock: number;
+    max_chances_per_student?: number;
+    total_chances_limit?: number | null;
+    my_chances_used?: number;
+    my_chances_remaining?: number;
+    total_claims_count?: number;
+    claimers?: Array<{
+      studentId: number;
+      studentName: string;
+      isSelf: boolean;
+      chancesCount: number;
+      lastClaimedAt: string;
+    }>;
+    winners?: Array<{
+      studentId: number;
+      studentName: string;
+      studentCode: string | null;
+      chancesCount: number;
+      totalPoolChances: number;
+      drawnBy: string;
+      drawnAt: string;
+    }>;
   }>;
   rewardRequests: Array<{
     id: number;
@@ -205,16 +236,44 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const [savingProfile, setSavingProfile] = useState(false);
   const [sendingTelegramReportNow, setSendingTelegramReportNow] = useState(false);
 
-  // Account Switcher Modal
+  // Account Switcher & Rewards Interactive State
   const [showSwitcher, setShowSwitcher] = useState(false);
   const [showTourVideo, setShowTourVideo] = useState(false);
   const [copiedParentLink, setCopiedParentLink] = useState(false);
+  const [claimingRewardId, setClaimingRewardId] = useState<number | null>(null);
+  const [cardImageIdx, setCardImageIdx] = useState<Record<number, number>>({});
+  const [rewardGalleryModal, setRewardGalleryModal] = useState<{
+    title: string;
+    images: string[];
+    index: number;
+  } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const pillsScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const scrollTopPills = (direction: 'right' | 'left') => {
+    const el = pillsScrollRef.current;
+    if (!el) return;
+    const offset = direction === 'right' ? 220 : -220;
+    el.scrollBy({ left: offset, behavior: 'smooth' });
+  };
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const activeStudentCacheKey = `dar_std_dash_v1_${session.impersonation?.studentId || session.user?.id || 0}`;
 
   const loadDashboard = useCallback(async () => {
     setError(null);
     try {
       const payload = await apiRequest<StudentDashboardPayload>('/api/student/dashboard');
       setData(payload);
+      try {
+        sessionStorage.setItem(activeStudentCacheKey, JSON.stringify(payload));
+      } catch {
+        // Ignore storage quota errors
+      }
       setProfileForm({
         fullName: payload.student.full_name || '',
         phone: payload.student.phone || '',
@@ -228,14 +287,37 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [activeStudentCacheKey]);
 
-  // Clear isolated student data immediately when active user changes!
+  // Clear isolated student data immediately when active user changes, hydrate cached user-scoped frame if present!
   useEffect(() => {
-    setData(null);
-    setLoading(true);
+    let hydrated: StudentDashboardPayload | null = null;
+    try {
+      const raw = sessionStorage.getItem(activeStudentCacheKey);
+      if (raw) {
+        hydrated = JSON.parse(raw) as StudentDashboardPayload;
+      }
+    } catch {
+      hydrated = null;
+    }
+
+    if (hydrated && hydrated.student) {
+      setData(hydrated);
+      setLoading(false);
+      setProfileForm({
+        fullName: hydrated.student.full_name || '',
+        phone: hydrated.student.phone || '',
+        username: hydrated.student.username || '',
+        age: String(hydrated.student.age || 12),
+        isKhatem: Boolean(hydrated.student.is_khatem),
+        groupId: hydrated.student.group_id ? String(hydrated.student.group_id) : '',
+      });
+    } else {
+      setData(null);
+      setLoading(true);
+    }
     loadDashboard();
-  }, [session.user?.id, session.impersonation?.studentId, loadDashboard]);
+  }, [session.user?.id, session.impersonation?.studentId, activeStudentCacheKey, loadDashboard]);
 
   useEffect(() => {
     loadDashboard();
@@ -258,15 +340,23 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   }, [session.impersonation, session.user?.id, session.user?.role]);
 
   const handleRequestReward = async (rewardId: number) => {
+    setClaimingRewardId(rewardId);
     try {
-      await apiRequest('/api/student/reward-requests', {
-        method: 'POST',
-        body: JSON.stringify({ rewardId }),
-      });
-      setToast('تم إرسال طلب المكافأة للإدارة بنجاح.');
+      const res = await apiRequest<{ ok: boolean; myChancesUsed?: number; maxChances?: number }>(
+        '/api/student/reward-requests',
+        {
+          method: 'POST',
+          body: JSON.stringify({ rewardId }),
+        }
+      );
+      setToast(
+        `تم استخدام الفرصة بنجاح ودخولك السحب العشوائي (${res.myChancesUsed || 1}/${res.maxChances || 3})!`
+      );
       await loadDashboard();
     } catch (err) {
-      setToast(err instanceof Error ? err.message : 'تعذر طلب المكافأة.');
+      setToast(err instanceof Error ? err.message : 'تعذر استخدام الفرصة.');
+    } finally {
+      setClaimingRewardId(null);
     }
   };
 
@@ -318,21 +408,76 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
   const unreadNotifs = data?.notifications.filter((n) => !n.is_read).length || 0;
   const pendingWirds = (data?.wirds || []).filter((w) => w.status === 'pending');
 
-  const navItems: Array<{ id: StudentTab; label: string; icon: React.ReactNode }> = [
-    { id: 'overview', label: 'لوحة الطالب', icon: <BookOpen className="h-4 w-4" /> },
-    { id: 'leaderboard', label: 'لوحة الشرف والترتيب', icon: <Trophy className="h-4 w-4" /> },
-    { id: 'community', label: 'جروب المنصة', icon: <Users className="h-4 w-4" /> },
+  const navItems: Array<{
+    id: StudentTab;
+    label: string;
+    icon: React.ReactNode;
+    pillBadgeBg: string;
+  }> = [
+    {
+      id: 'overview',
+      label: 'لوحة الطالب',
+      icon: <BookOpen className="h-4 w-4" />,
+      pillBadgeBg: 'bg-sky-100 text-[#0086BA]',
+    },
+    {
+      id: 'leaderboard',
+      label: 'لوحة الشرف والترتيب',
+      icon: <Trophy className="h-4 w-4" />,
+      pillBadgeBg: 'bg-amber-100 text-amber-700',
+    },
+    {
+      id: 'community',
+      label: 'جروب المنصة',
+      icon: <Users className="h-4 w-4" />,
+      pillBadgeBg: 'bg-emerald-100 text-emerald-700',
+    },
     {
       id: 'memorization',
       label: `الماضي واللوح${pendingWirds.length ? ` (${pendingWirds.length})` : ''}`,
       icon: <CalendarCheck className="h-4 w-4" />,
+      pillBadgeBg: 'bg-pink-100 text-[#A63A79]',
     },
-    { id: 'points', label: 'النقاط والحضور', icon: <Award className="h-4 w-4" /> },
-    { id: 'rewards', label: 'المكافآت', icon: <Gift className="h-4 w-4" /> },
-    { id: 'support', label: 'تواصل مع دعم المنصة', icon: <LifeBuoy className="h-4 w-4" /> },
-    { id: 'ai', label: 'المساعد الذكي للتحفيظ', icon: <Sparkles className="h-4 w-4" /> },
-    { id: 'notifications', label: `الإشعارات${unreadNotifs ? ` (${unreadNotifs})` : ''}`, icon: <Bell className="h-4 w-4" /> },
-    ...(!isImpersonated ? [{ id: 'profile' as StudentTab, label: 'حسابي', icon: <UserCog className="h-4 w-4" /> }] : []),
+    {
+      id: 'points',
+      label: 'النقاط والحضور',
+      icon: <Award className="h-4 w-4" />,
+      pillBadgeBg: 'bg-indigo-100 text-indigo-700',
+    },
+    {
+      id: 'rewards',
+      label: 'المكافآت',
+      icon: <Gift className="h-4 w-4" />,
+      pillBadgeBg: 'bg-lime-100 text-lime-700',
+    },
+    {
+      id: 'support',
+      label: 'تواصل مع دعم المنصة',
+      icon: <LifeBuoy className="h-4 w-4" />,
+      pillBadgeBg: 'bg-teal-100 text-teal-700',
+    },
+    {
+      id: 'ai',
+      label: 'المساعد الذكي للتحفيظ',
+      icon: <Sparkles className="h-4 w-4" />,
+      pillBadgeBg: 'bg-violet-100 text-violet-700',
+    },
+    {
+      id: 'notifications',
+      label: `الإشعارات${unreadNotifs ? ` (${unreadNotifs})` : ''}`,
+      icon: <Bell className="h-4 w-4" />,
+      pillBadgeBg: 'bg-orange-100 text-orange-700',
+    },
+    ...(!isImpersonated
+      ? [
+          {
+            id: 'profile' as StudentTab,
+            label: 'حسابي',
+            icon: <UserCog className="h-4 w-4" />,
+            pillBadgeBg: 'bg-slate-100 text-slate-700',
+          },
+        ]
+      : []),
   ];
 
   const presentCount = data?.attendance.filter((a) => a.status === 'present').length ?? 0;
@@ -472,14 +617,14 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     setActiveTab(item.id);
                     setMobileMenuOpen(false);
                   }}
-                  className={`flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-sm font-bold transition-all cursor-pointer ${
+                  className={`el-btn-press flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-sm font-bold transition-all cursor-pointer ${
                     isActive
-                      ? 'bg-[#00A8E8] text-white shadow-[0_6px_16px_-4px_rgba(0,168,232,0.45)]'
-                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                      ? 'bg-gradient-to-l from-[#00A8E8] to-[#0086BA] text-white shadow-[0_8px_18px_-4px_rgba(0,168,232,0.45)]'
+                      : 'text-slate-600 hover:bg-sky-50/70 hover:text-slate-900'
                   }`}
                 >
                   <span className="flex items-center gap-2.5 truncate">
-                    <span className={isActive ? 'text-white' : 'text-sky-500'}>{item.icon}</span>
+                    <span className={isActive ? 'text-white' : 'text-[#00A8E8]'}>{item.icon}</span>
                     <span className="truncate">{item.label}</span>
                   </span>
                   {isActive && <ArrowLeft className="h-4 w-4 shrink-0" />}
@@ -571,25 +716,55 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
         {/* Center Main Workspace */}
         <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-7 space-y-5">
-          {/* Calm Top Pill Filters (matching reference screenshot) */}
-          <div className="flex items-center gap-2 overflow-x-auto pb-1">
-            {navItems.map((item) => {
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold whitespace-nowrap transition-all cursor-pointer ${
-                    active
-                      ? 'bg-[#00A8E8] text-white shadow-[0_6px_16px_-4px_rgba(0,168,232,0.4)]'
-                      : 'bg-white text-slate-600 shadow-[0_2px_10px_rgba(15,23,42,0.04)] hover:bg-slate-50'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
+          {/* Top Pill Filters with Circular Arrows (matching El-Khetta) */}
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => scrollTopPills('right')}
+              aria-label="التمرير لليمين"
+              className="el-btn-press hidden sm:flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white text-[#00A8E8] shadow-[0_4px_14px_rgba(15,23,42,0.06)] border border-slate-100 hover:bg-sky-50 cursor-pointer"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+
+            <div
+              ref={pillsScrollRef}
+              className="no-scrollbar flex flex-1 items-center gap-2 overflow-x-auto py-1"
+            >
+              {navItems.map((item) => {
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveTab(item.id)}
+                    className={`el-btn-press inline-flex items-center gap-2 rounded-full pl-4 pr-2.5 py-2 text-xs font-extrabold whitespace-nowrap shrink-0 transition-all cursor-pointer ${
+                      active
+                        ? 'bg-gradient-to-l from-[#00A8E8] to-[#0086BA] text-white shadow-[0_8px_20px_-6px_rgba(0,168,232,0.52)]'
+                        : 'bg-white text-slate-700 border border-white shadow-[0_3px_12px_rgba(15,23,42,0.05)] hover:bg-sky-50/70'
+                    }`}
+                  >
+                    <span
+                      className={`flex h-6 w-6 items-center justify-center rounded-full transition-colors ${
+                        active ? 'bg-white/20 text-white' : item.pillBadgeBg
+                      }`}
+                    >
+                      {item.icon}
+                    </span>
+                    <span>{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => scrollTopPills('left')}
+              aria-label="التمرير لليسار"
+              className="el-btn-press hidden sm:flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-white text-[#00A8E8] shadow-[0_4px_14px_rgba(15,23,42,0.06)] border border-slate-100 hover:bg-sky-50 cursor-pointer"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
           </div>
 
           {toast && (
@@ -611,7 +786,7 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               جاري تحميل لوحة الطالب...
             </div>
           ) : (
-            <>
+            <div key={activeTab} className="animate-fade-slide-up space-y-5">
               {/* OVERVIEW */}
               {activeTab === 'overview' && (
                 <div className="space-y-5">
@@ -671,189 +846,267 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     </div>
                   )}
 
-                  {/* Soft Course-Style Progress Card 1: Memorization & Group */}
-                  <div className="rounded-3xl bg-white p-5 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.06)] border border-slate-100/80">
-                    <div className="flex flex-wrap items-center justify-between gap-4">
-                      <div className="flex items-center gap-3.5">
-                        <div className="flex h-13 w-13 items-center justify-center rounded-2xl bg-[#E1F4FD] text-[#0096D6]">
-                          <BookOpen className="h-6 w-6" />
-                        </div>
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h1 className="text-base sm:text-lg font-extrabold text-slate-900">
-                              {data.student.group_name || 'حلقة التحفيظ اليومية'}
-                            </h1>
-                            <span className="text-xs text-slate-400">·</span>
-                            <span className="text-xs font-semibold text-slate-500">
-                              {data.student.teacher_name
-                                ? `الشيخ / ${data.student.teacher_name}`
-                                : `الطالب: ${data.student.full_name}`}
-                            </span>
-                          </div>
-                          <div className="mt-1 text-xs text-slate-500">
-                            الحالة:{' '}
-                            <span className="font-bold text-[#0086BA]">
-                              {data.student.is_khatem ? 'خاتم للقرآن الكريم' : 'غير خاتم (حفظ + ماضي)'}
-                            </span>{' '}
-                            · ورد قيد التسميع:{' '}
-                            <span className="font-mono-num font-bold text-slate-700">{pendingWirds.length}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('memorization')}
-                        className="inline-flex items-center gap-2 rounded-full bg-[#00A8E8] px-5 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-[#0094CD] cursor-pointer"
-                      >
-                        عرض الماضي واللوح
-                        <ArrowLeft className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-
-                    {pendingWirds.length > 0 && (
-                      <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
-                        {pendingWirds.map((w) => (
-                          <div
-                            key={w.id}
-                            className="flex items-center justify-between rounded-2xl bg-[#F8FAFC] border border-slate-100 px-3.5 py-2.5 text-xs"
-                          >
-                            <div>
-                              <span
-                                className={`inline-block rounded-lg px-2 py-0.5 text-[10px] font-extrabold ml-1.5 ${
-                                  w.wird_type === 'madi'
-                                    ? 'bg-sky-100 text-sky-800'
-                                    : 'bg-emerald-100 text-emerald-800'
-                                }`}
-                              >
-                                {w.wird_type === 'madi' ? 'ماضي' : 'لوح'}
-                              </span>
-                              <span className="font-bold text-slate-900">{w.content_title}</span>
-                              {w.is_repeat_carryover === 1 && (
-                                <span className="mr-1.5 rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
-                                  إعادة
-                                </span>
-                              )}
+                  {/* El-Khetta Horizontal Milestone Card 1: Memorization & Group */}
+                  {(() => {
+                    const memPct = Math.min(100, Math.max(12, data.memorization.length * 12));
+                    const attPct = Math.min(100, Math.max(10, presentCount * 10));
+                    return (
+                      <>
+                        <div className="animate-fade-slide-up el-stagger-1 el-card-hover rounded-[24px] border border-slate-100/90 border-r-4 border-r-[#A63A79] bg-white p-5 sm:p-6 shadow-[0_10px_32px_-12px_rgba(15,23,42,0.07)]">
+                          <div className="flex flex-wrap items-center justify-between gap-4">
+                            <div className="flex items-center gap-3.5 min-w-0">
+                              <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#A63A79] to-[#D946EF] text-white shadow-[0_8px_18px_-6px_rgba(166,58,121,0.5)]">
+                                <BookOpen className="h-7 w-7 animate-float-slow" />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="flex flex-wrap items-center gap-2.5">
+                                  <h1 className="text-base sm:text-lg font-extrabold text-slate-900">
+                                    {data.student.group_name || 'حلقة التحفيظ اليومية'}
+                                  </h1>
+                                  <span className="text-slate-300">|</span>
+                                  <div className="inline-flex items-center gap-2">
+                                    <div className="h-8 w-8 shrink-0 overflow-hidden rounded-full ring-2 ring-[#A63A79]/35 bg-sky-50">
+                                      <img
+                                        src="/assets/aistudio/image_6d330e7c.png"
+                                        alt="المعلم"
+                                        referrerPolicy="no-referrer"
+                                        className="h-full w-full object-cover object-top"
+                                      />
+                                    </div>
+                                    <span className="text-xs font-bold text-slate-600">
+                                      {data.student.teacher_name
+                                        ? `الشيخ / ${data.student.teacher_name}`
+                                        : `الطالب: ${data.student.full_name}`}
+                                    </span>
+                                  </div>
+                                </div>
+                                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                                  <span>
+                                    الحالة:{' '}
+                                    <strong className="text-[#0086BA]">
+                                      {data.student.is_khatem ? 'خاتم للقرآن الكريم' : 'غير خاتم (حفظ + ماضي)'}
+                                    </strong>
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    ورد قيد التسميع:{' '}
+                                    <strong className="font-mono-num text-slate-800">{pendingWirds.length}</strong>
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    إجمالي الأوجه:{' '}
+                                    <strong className="font-mono-num text-slate-800">{totalPagesRead}</strong>
+                                  </span>
+                                </div>
+                              </div>
                             </div>
-                            <span className="font-mono-num text-[11px] text-slate-500">{w.target_date}</span>
                           </div>
-                        ))}
-                      </div>
-                    )}
 
-                    <div className="mt-4">
-                      <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
-                        <div
-                          className="h-full rounded-full bg-gradient-to-l from-[#00A8E8] to-[#38BDF8] transition-all"
-                          style={{
-                            width: `${Math.min(100, Math.max(8, data.memorization.length * 12))}%`,
-                          }}
-                        />
-                      </div>
-                    </div>
-                  </div>
+                          {pendingWirds.length > 0 && (
+                            <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                              {pendingWirds.map((w) => (
+                                <div
+                                  key={w.id}
+                                  className="flex items-center justify-between rounded-2xl bg-[#F8FAFC] border border-slate-100 px-3.5 py-2.5 text-xs transition hover:border-sky-200"
+                                >
+                                  <div>
+                                    <span
+                                      className={`inline-block rounded-lg px-2 py-0.5 text-[10px] font-extrabold ml-1.5 ${
+                                        w.wird_type === 'madi'
+                                          ? 'bg-sky-100 text-sky-800'
+                                          : 'bg-emerald-100 text-emerald-800'
+                                      }`}
+                                    >
+                                      {w.wird_type === 'madi' ? 'ماضي' : 'لوح'}
+                                    </span>
+                                    <span className="font-bold text-slate-900">{w.content_title}</span>
+                                    {w.is_repeat_carryover === 1 && (
+                                      <span className="mr-1.5 rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
+                                        إعادة
+                                      </span>
+                                    )}
+                                  </div>
+                                  <span className="font-mono-num text-[11px] text-slate-500">{w.target_date}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
 
-                  {/* Soft Course-Style Progress Card 2: Assignments & Attendance */}
-                  <div className="rounded-3xl bg-white p-5 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.06)] border border-slate-100/80">
-                    <div className="flex flex-wrap items-center justify-between gap-4">
-                      <div className="flex items-center gap-3.5">
-                        <div className="flex h-13 w-13 items-center justify-center rounded-2xl bg-[#FCE7F3] text-[#DB2777]">
-                          <CalendarCheck className="h-6 w-6" />
-                        </div>
-                        <div>
-                          <h2 className="text-base font-extrabold text-slate-900">
-                            الواجبات والمواظبة اليومية
-                          </h2>
-                          <div className="mt-1 text-xs text-slate-500">
-                            الواجبات المتاحة:{' '}
-                            <span className="font-mono-num font-bold text-slate-700">
-                              {data.assignments.length}
-                            </span>{' '}
-                            · أيام الحضور:{' '}
-                            <span className="font-mono-num font-bold text-emerald-700">{presentCount}</span>
+                          {/* Milestone Progress Track + Plum CTA Button matching reference */}
+                          <div className="mt-5 flex flex-col sm:flex-row sm:items-center gap-4">
+                            <div className="relative flex-1 py-2">
+                              <div className="h-3 w-full overflow-hidden rounded-full bg-[#EEF2F6]">
+                                <div
+                                  className="el-progress-shimmer h-full rounded-full bg-gradient-to-l from-[#EC4899] via-[#C03982] to-[#A63A79] transition-all duration-700"
+                                  style={{ width: `${memPct}%` }}
+                                />
+                              </div>
+                              <div
+                                className={`el-milestone-node absolute top-1/2 -translate-y-1/2 right-[28%] flex h-8 w-8 items-center justify-center rounded-full border shadow-sm transition ${
+                                  memPct >= 28
+                                    ? 'border-[#A63A79]/30 bg-white text-[#A63A79]'
+                                    : 'border-slate-200 bg-white text-slate-400'
+                                }`}
+                                title="محطة المتابعة الأولى"
+                              >
+                                <BookOpen className="h-3.5 w-3.5" />
+                              </div>
+                              <div
+                                className={`el-milestone-node absolute top-1/2 -translate-y-1/2 right-[74%] flex h-8 w-8 items-center justify-center rounded-full border shadow-sm transition ${
+                                  memPct >= 74
+                                    ? 'border-amber-300 bg-amber-50 text-amber-600'
+                                    : 'border-slate-200 bg-white text-slate-400'
+                                }`}
+                                title="مكافأة الإتقان"
+                              >
+                                <Gift className="h-3.5 w-3.5" />
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => setActiveTab('memorization')}
+                              className="el-btn-press inline-flex items-center justify-center gap-2 rounded-full bg-gradient-to-l from-[#A63A79] to-[#8C2B63] px-6 py-2.5 text-xs sm:text-sm font-extrabold text-white shadow-[0_8px_18px_-6px_rgba(166,58,121,0.55)] hover:brightness-105 cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <span>عرض الماضي واللوح</span>
+                              <ArrowLeft className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         </div>
-                      </div>
 
-                      <button
-                        type="button"
-                        onClick={() => setActiveTab('points')}
-                        className="inline-flex items-center gap-2 rounded-full bg-[#B84A84] px-5 py-2 text-xs font-bold text-white shadow-xs transition hover:opacity-95 cursor-pointer"
-                      >
-                        سجل النقاط
-                        <ArrowLeft className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
+                        {/* El-Khetta Horizontal Milestone Card 2: Assignments & Attendance */}
+                        <div className="animate-fade-slide-up el-stagger-2 el-card-hover rounded-[24px] border border-slate-100/90 border-r-4 border-r-[#00A8E8] bg-white p-5 sm:p-6 shadow-[0_10px_32px_-12px_rgba(15,23,42,0.07)]">
+                          <div className="flex flex-wrap items-center justify-between gap-4">
+                            <div className="flex items-center gap-3.5">
+                              <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-[#00A8E8] to-[#0284C7] text-white shadow-[0_8px_18px_-6px_rgba(0,168,232,0.48)]">
+                                <CalendarCheck className="h-7 w-7 animate-float-slow" />
+                              </div>
+                              <div>
+                                <div className="flex flex-wrap items-center gap-2.5">
+                                  <h2 className="text-base sm:text-lg font-extrabold text-slate-900">
+                                    الواجبات والمواظبة اليومية
+                                  </h2>
+                                  <span className="text-slate-300">|</span>
+                                  <span className="text-xs font-bold text-emerald-700">
+                                    حضور {presentCount} يوم
+                                  </span>
+                                </div>
+                                <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                                  <span>
+                                    الواجبات المتاحة:{' '}
+                                    <strong className="font-mono-num text-slate-800">{data.assignments.length}</strong>
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    أيام الحضور:{' '}
+                                    <strong className="font-mono-num text-emerald-700">{presentCount}</strong>
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
 
-                    <div className="mt-4">
-                      <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
-                        <div
-                          className="h-full rounded-full bg-gradient-to-l from-[#DB2777] to-[#F472B6] transition-all"
-                          style={{
-                            width: `${Math.min(100, Math.max(8, presentCount * 10))}%`,
-                          }}
-                        />
-                      </div>
-                    </div>
-                  </div>
+                          <div className="mt-5 flex flex-col sm:flex-row sm:items-center gap-4">
+                            <div className="relative flex-1 py-2">
+                              <div className="h-3 w-full overflow-hidden rounded-full bg-[#EEF2F6]">
+                                <div
+                                  className="el-progress-shimmer h-full rounded-full bg-gradient-to-l from-[#38BDF8] via-[#00A8E8] to-[#0284C7] transition-all duration-700"
+                                  style={{ width: `${attPct}%` }}
+                                />
+                              </div>
+                              <div
+                                className={`el-milestone-node absolute top-1/2 -translate-y-1/2 right-[28%] flex h-8 w-8 items-center justify-center rounded-full border shadow-sm transition ${
+                                  attPct >= 28
+                                    ? 'border-sky-300 bg-white text-[#00A8E8]'
+                                    : 'border-slate-200 bg-white text-slate-400'
+                                }`}
+                                title="محطة الالتزام"
+                              >
+                                <Flame className="h-3.5 w-3.5" />
+                              </div>
+                              <div
+                                className={`el-milestone-node absolute top-1/2 -translate-y-1/2 right-[74%] flex h-8 w-8 items-center justify-center rounded-full border shadow-sm transition ${
+                                  attPct >= 74
+                                    ? 'border-amber-300 bg-amber-50 text-amber-600'
+                                    : 'border-slate-200 bg-white text-slate-400'
+                                }`}
+                                title="مكافأة المواظبة"
+                              >
+                                <Trophy className="h-3.5 w-3.5" />
+                              </div>
+                            </div>
 
-                  {/* Calm Dual-Wallet Points Ledger */}
-                  <div className="rounded-3xl bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.06)] border border-slate-100/80">
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                      <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                        تفصيل دفتر النقاط (الليدر بورد والجوائز)
-                      </h2>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="rounded-full bg-amber-50 border border-amber-200/80 px-3 py-1 font-mono-num text-xs font-bold text-amber-800">
-                          نقاط الليدر بورد: {data.points.leaderboardBalance ?? data.points.balance}
-                        </span>
-                        <span className="rounded-full bg-emerald-50 border border-emerald-200/80 px-3 py-1 font-mono-num text-xs font-bold text-emerald-800">
-                          نقاط الجوائز: {data.points.rewardsBalance ?? data.points.balance}
-                        </span>
-                      </div>
-                    </div>
-                    <p className="text-[11px] text-slate-500 mb-4">
-                      نقاط الحفظ والخصومات تُضاف وتُخصم من الرصيدين معاً، أما شراء الجوائز فيُخصم من نقاط الجوائز فقط ولا يؤثر على ترتيبك في الليدر بورد.
-                    </p>
-                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-                      <div className="rounded-2xl bg-[#F8FAFC] p-3.5">
-                        <div className="text-[11px] font-semibold text-slate-500">نقاط الحفظ</div>
-                        <div className="mt-1 font-mono-num text-lg font-extrabold text-emerald-600">
-                          {data.points.memorizationPoints > 0 ? `+${data.points.memorizationPoints}` : data.points.memorizationPoints}
+                            <button
+                              type="button"
+                              onClick={() => setActiveTab('points')}
+                              className="el-btn-press inline-flex items-center justify-center gap-2 rounded-full bg-gradient-to-l from-[#A63A79] to-[#8C2B63] px-6 py-2.5 text-xs sm:text-sm font-extrabold text-white shadow-[0_8px_18px_-6px_rgba(166,58,121,0.55)] hover:brightness-105 cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <span>متابعة النقاط</span>
+                              <ArrowLeft className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                      <div className="rounded-2xl bg-[#F8FAFC] p-3.5">
-                        <div className="text-[11px] font-semibold text-slate-500">خصومات التكرار والإعادة</div>
-                        <div className="mt-1 font-mono-num text-lg font-extrabold text-amber-600">
-                          {data.points.repetitionDeductions}
+
+                        {/* Calm Dual-Wallet Points Ledger */}
+                        <div className="animate-fade-slide-up el-stagger-3 el-card-hover rounded-[24px] bg-white p-6 shadow-[0_10px_32px_-12px_rgba(15,23,42,0.06)] border border-slate-100/90">
+                          <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                            <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
+                              تفصيل دفتر النقاط (الليدر بورد والجوائز)
+                            </h2>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="rounded-full bg-amber-50 border border-amber-200/80 px-3 py-1 font-mono-num text-xs font-bold text-amber-800">
+                                نقاط الليدر بورد: {data.points.leaderboardBalance ?? data.points.balance}
+                              </span>
+                              <span className="rounded-full bg-emerald-50 border border-emerald-200/80 px-3 py-1 font-mono-num text-xs font-bold text-emerald-800">
+                                نقاط الجوائز: {data.points.rewardsBalance ?? data.points.balance}
+                              </span>
+                            </div>
+                          </div>
+                          <p className="text-[11px] text-slate-500 mb-4">
+                            نقاط الحفظ والخصومات تُضاف وتُخصم من الرصيدين معاً، أما شراء الجوائز فيُخصم من نقاط الجوائز فقط ولا يؤثر على ترتيبك في الليدر بورد.
+                          </p>
+                          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                            <div className="el-card-hover rounded-2xl bg-[#F8FAFC] border border-slate-100 p-3.5">
+                              <div className="text-[11px] font-semibold text-slate-500">نقاط الحفظ</div>
+                              <div className="mt-1 font-mono-num text-lg font-extrabold text-emerald-600">
+                                {data.points.memorizationPoints > 0 ? `+${data.points.memorizationPoints}` : data.points.memorizationPoints}
+                              </div>
+                            </div>
+                            <div className="el-card-hover rounded-2xl bg-[#F8FAFC] border border-slate-100 p-3.5">
+                              <div className="text-[11px] font-semibold text-slate-500">خصومات التكرار والإعادة</div>
+                              <div className="mt-1 font-mono-num text-lg font-extrabold text-amber-600">
+                                {data.points.repetitionDeductions}
+                              </div>
+                            </div>
+                            <div className="el-card-hover rounded-2xl bg-[#F8FAFC] border border-slate-100 p-3.5">
+                              <div className="text-[11px] font-semibold text-slate-500">خصومات الغياب (-20)</div>
+                              <div className="mt-1 font-mono-num text-lg font-extrabold text-rose-600">
+                                {data.points.absenceDeductions}
+                              </div>
+                            </div>
+                            <div className="el-card-hover rounded-2xl bg-[#F8FAFC] border border-slate-100 p-3.5">
+                              <div className="text-[11px] font-semibold text-slate-500">مكافآت إضافية</div>
+                              <div className="mt-1 font-mono-num text-lg font-extrabold text-sky-600">
+                                +{data.points.rewards}
+                              </div>
+                            </div>
+                            <div className="el-card-hover rounded-2xl bg-[#F8FAFC] border border-slate-100 p-3.5">
+                              <div className="text-[11px] font-semibold text-slate-500">مشتريات الجوائز</div>
+                              <div className="mt-1 font-mono-num text-lg font-extrabold text-violet-700">
+                                {data.points.spentOnRewards > 0 ? `-${data.points.spentOnRewards}` : 0}
+                              </div>
+                            </div>
+                            <div className="el-card-hover rounded-2xl bg-[#F8FAFC] border border-slate-100 p-3.5">
+                              <div className="text-[11px] font-semibold text-slate-500">عمليات عكسية</div>
+                              <div className="mt-1 font-mono-num text-lg font-extrabold text-indigo-600">
+                                +{data.points.reversals}
+                              </div>
+                            </div>
+                          </div>
                         </div>
-                      </div>
-                      <div className="rounded-2xl bg-[#F8FAFC] p-3.5">
-                        <div className="text-[11px] font-semibold text-slate-500">خصومات الغياب (-20)</div>
-                        <div className="mt-1 font-mono-num text-lg font-extrabold text-rose-600">
-                          {data.points.absenceDeductions}
-                        </div>
-                      </div>
-                      <div className="rounded-2xl bg-[#F8FAFC] p-3.5">
-                        <div className="text-[11px] font-semibold text-slate-500">مكافآت إضافية</div>
-                        <div className="mt-1 font-mono-num text-lg font-extrabold text-sky-600">
-                          +{data.points.rewards}
-                        </div>
-                      </div>
-                      <div className="rounded-2xl bg-[#F8FAFC] p-3.5">
-                        <div className="text-[11px] font-semibold text-slate-500">مشتريات الجوائز</div>
-                        <div className="mt-1 font-mono-num text-lg font-extrabold text-violet-700">
-                          {data.points.spentOnRewards > 0 ? `-${data.points.spentOnRewards}` : 0}
-                        </div>
-                      </div>
-                      <div className="rounded-2xl bg-[#F8FAFC] p-3.5">
-                        <div className="text-[11px] font-semibold text-slate-500">عمليات عكسية</div>
-                        <div className="mt-1 font-mono-num text-lg font-extrabold text-indigo-600">
-                          +{data.points.reversals}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
+                      </>
+                    );
+                  })()}
                 </div>
               )}
 
@@ -992,8 +1245,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     </div>
                   )}
 
-                  <div className="rounded-xl border border-slate-200 bg-white p-6">
-                    <h2 className="text-base font-bold text-slate-900 mb-4">الواجبات والمقررات المطلوبة</h2>
+                  <div className="el-card-hover rounded-[24px] border border-slate-100 bg-white p-6 shadow-[0_10px_32px_-12px_rgba(15,23,42,0.06)]">
+                    <h2 className="text-base font-extrabold text-slate-900 mb-4">الواجبات والمقررات المطلوبة</h2>
                     {data.assignments.length === 0 ? (
                       <p className="text-sm text-slate-500">لا توجد واجبات مسجلة حالياً.</p>
                     ) : (
@@ -1018,9 +1271,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
               {/* POINTS & ATTENDANCE */}
               {activeTab === 'points' && (
                 <div className="space-y-6">
-                  <div className="rounded-xl border border-slate-200 bg-white p-6">
+                  <div className="el-card-hover rounded-[24px] border border-slate-100 bg-white p-6 shadow-[0_10px_32px_-12px_rgba(15,23,42,0.06)]">
                     <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-                      <h2 className="text-base font-bold text-slate-900">سجل معاملات النقاط</h2>
+                      <h2 className="text-base font-extrabold text-slate-900">سجل معاملات النقاط</h2>
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="rounded-full bg-amber-50 border border-amber-200 px-3 py-1 font-mono-num text-xs font-bold text-amber-900">
                           نقاط الليدر بورد: {data.points.leaderboardBalance ?? data.points.balance} نقطة
@@ -1092,8 +1345,8 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                     )}
                   </div>
 
-                  <div className="rounded-xl border border-slate-200 bg-white p-6">
-                    <h2 className="text-base font-bold text-slate-900 mb-4">سجل الحضور والغياب</h2>
+                  <div className="el-card-hover rounded-[24px] border border-slate-100 bg-white p-6 shadow-[0_10px_32px_-12px_rgba(15,23,42,0.06)]">
+                    <h2 className="text-base font-extrabold text-slate-900 mb-4">سجل الحضور والغياب</h2>
                     {data.attendance.length === 0 ? (
                       <p className="text-sm text-slate-500">لا توجد سجلات حضور حتى الآن.</p>
                     ) : (
@@ -1133,93 +1386,427 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                 </div>
               )}
 
-              {/* REWARDS */}
-              {activeTab === 'rewards' && (
-                <div className="space-y-6">
-                  <div className="rounded-xl border border-slate-200 bg-white p-6">
-                    <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                      <h2 className="text-base font-bold text-slate-900">كتالوج المكافآت والجوائز</h2>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="rounded-full bg-emerald-50 border border-emerald-200 px-3 py-1 font-mono-num text-xs font-bold text-emerald-900">
-                          نقاط الجوائز: {data.points.rewardsBalance ?? data.points.balance} نقطة
+              {/* REWARDS — EL-KHETTA CHALLENGE STYLE */}
+              {activeTab === 'rewards' && (() => {
+                const spendable =
+                  data.points.availableRewardsBalance ?? data.points.rewardsBalance ?? data.points.balance;
+                const endMs = data.rewardsChallengeEndAt ? Date.parse(data.rewardsChallengeEndAt) : NaN;
+                const hasChallengeTimer = Number.isFinite(endMs);
+                const diffMs = hasChallengeTimer ? Math.max(0, endMs - nowMs) : 0;
+                const challengeExpired = hasChallengeTimer && diffMs <= 0;
+                const totalSec = Math.floor(diffMs / 1000);
+                const cDays = String(Math.floor(totalSec / 86400)).padStart(2, '0');
+                const cHours = String(Math.floor((totalSec % 86400) / 3600)).padStart(2, '0');
+                const cMins = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+                const cSecs = String(totalSec % 60).padStart(2, '0');
+
+                const allWinners = data.rewards.flatMap((rw) =>
+                  (rw.winners || []).map((w) => ({
+                    ...w,
+                    rewardId: rw.id,
+                    rewardTitle: rw.title,
+                  }))
+                );
+
+                return (
+                  <div className="mx-auto max-w-4xl space-y-6 pb-8">
+                    {/* Hanging Challenge Countdown Banner (matching reference screenshot) */}
+                    <div className="flex flex-col items-center pt-1">
+                      <div className="flex w-44 justify-between px-4">
+                        <span className="h-4 w-1 rounded-full bg-gradient-to-b from-amber-300 to-rose-400" />
+                        <span className="h-4 w-1 rounded-full bg-gradient-to-b from-amber-300 to-rose-400" />
+                      </div>
+                      <div
+                        className={`animate-hanging-sway relative w-full max-w-[400px] rounded-[24px] px-5 py-4 text-white shadow-[0_18px_36px_-12px_rgba(234,88,12,0.48)] ${
+                          challengeExpired
+                            ? 'bg-gradient-to-l from-emerald-600 via-teal-600 to-cyan-600'
+                            : 'bg-gradient-to-l from-[#FB923C] via-[#F97316] to-[#DC2626]'
+                        }`}
+                      >
+                        <div className="mb-3 flex items-center justify-center gap-2 text-xs sm:text-sm font-extrabold tracking-wide">
+                          <Hourglass className="h-4 w-4 animate-float-slow" />
+                          <span>
+                            {challengeExpired
+                              ? 'انتهى التحدي وتم سحب الفائزين عشوائياً'
+                              : 'الوقت الباقي لنهاية التحدي'}
+                          </span>
+                        </div>
+                        <div
+                          className="flex items-center justify-center gap-2 font-mono-num"
+                          dir="ltr"
+                        >
+                          {[
+                            { val: cDays, label: 'يوم' },
+                            { val: cHours, label: 'ساعة' },
+                            { val: cMins, label: 'دقيقة' },
+                            { val: cSecs, label: 'ثانية' },
+                          ].map((tile, idx) => (
+                            <React.Fragment key={tile.label}>
+                              {idx > 0 && (
+                                <span className="text-base font-extrabold text-white/75 -mt-3">:</span>
+                              )}
+                              <div className="flex min-w-[62px] flex-col items-center justify-center rounded-2xl bg-black/15 px-2.5 py-2 backdrop-blur-xs border border-white/15">
+                                <span className="text-xl sm:text-2xl font-extrabold leading-none">
+                                  {tile.val}
+                                </span>
+                                <span className="mt-1 text-[10px] font-bold text-white/90">
+                                  {tile.label}
+                                </span>
+                              </div>
+                            </React.Fragment>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Subtitle & Points Summary */}
+                    <div className="text-center space-y-2.5">
+                      <p className="text-xs sm:text-sm font-extrabold text-slate-700">
+                        اختار الجايزة اللي نفسك فيها واضغط «استخدم فرصة» - كل فرصة بتزوّد احتمال إنك تكون الكسبان.
+                      </p>
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-3.5 py-1 text-xs font-extrabold text-amber-900 shadow-2xs">
+                          <Coins className="h-3.5 w-3.5 text-amber-600" />
+                          نقاط الجوائز المتاحة:{' '}
+                          <span className="font-mono-num">{spendable}</span> نقطة
                         </span>
-                        <span className="rounded-full bg-amber-50 border border-amber-200 px-3 py-1 font-mono-num text-xs font-bold text-amber-900">
-                          نقاط الليدر بورد: {data.points.leaderboardBalance ?? data.points.balance} نقطة
+                        <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-white px-3.5 py-1 text-xs font-bold text-sky-900 shadow-2xs">
+                          <Trophy className="h-3.5 w-3.5 text-[#00A8E8]" />
+                          نقاط الليدر بورد (ثابتة لا تنقص):{' '}
+                          <span className="font-mono-num">
+                            {data.points.leaderboardBalance ?? data.points.balance}
+                          </span>
                         </span>
                       </div>
                     </div>
-                    <div className="mb-4 rounded-xl bg-sky-50/80 border border-sky-100 px-3.5 py-2 text-xs text-sky-900">
-                      شراء أي جائزة يُخصم من <strong>نقاط الجوائز فقط</strong> — ترتيبك في لوحة الشرف (الليدر بورد) محفوظ ولا يتأثر إطلاقاً.
-                      {data.points.pendingRewardsCost > 0 && (
-                        <span className="block mt-1 font-semibold text-amber-800">
-                          لديك طلبات قيد المراجعة تحجز {data.points.pendingRewardsCost} نقطة · المتاح لطلب جديد:{' '}
-                          <span className="font-mono-num">{data.points.availableRewardsBalance}</span> نقطة.
-                        </span>
-                      )}
-                    </div>
+
+                    {/* Winners Board Banner when draw results exist */}
+                    {allWinners.length > 0 && (
+                      <div className="animate-pop-in rounded-[24px] border border-amber-200 bg-gradient-to-l from-amber-50 via-white to-emerald-50 p-5 shadow-[0_10px_28px_-12px_rgba(245,158,11,0.3)] space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-500 text-white shadow-xs">
+                              <Crown className="h-5 w-5" />
+                            </div>
+                            <div>
+                              <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+                                لوحة الفائزين بالجوائز (بعد السحب العشوائي)
+                              </h3>
+                              <p className="text-[11px] text-slate-500">
+                                تم اختيار الفائزين عشوائياً حسب عدد الفرص التي استخدمها كل طالب
+                              </p>
+                            </div>
+                          </div>
+                          <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-extrabold text-emerald-800">
+                            {allWinners.length} فائز
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                          {allWinners.map((w, i) => (
+                            <div
+                              key={`${w.rewardId}-${w.studentId}-${i}`}
+                              className="flex items-center justify-between gap-3 rounded-2xl border border-amber-200/80 bg-white px-4 py-3 shadow-2xs"
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5 text-sm font-extrabold text-slate-900">
+                                  <Trophy className="h-4 w-4 text-amber-500 shrink-0" />
+                                  <span className="truncate">{w.studentName}</span>
+                                </div>
+                                <div className="mt-0.5 text-xs font-bold text-[#0086BA] truncate">
+                                  فاز بـ: {w.rewardTitle}
+                                </div>
+                              </div>
+                              <span className="rounded-full bg-amber-50 border border-amber-200 px-2.5 py-1 text-[11px] font-bold text-amber-800 whitespace-nowrap font-mono-num">
+                                {w.chancesCount} / {w.totalPoolChances} فرصة
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Rewards Cards List (Wide Horizontal Cards matching El-Khetta) */}
                     {data.rewards.length === 0 ? (
-                      <div className="rounded-2xl bg-[#F8FAFC] p-8 text-center text-sm text-slate-500">
+                      <div className="rounded-3xl border border-slate-100 bg-white p-10 text-center text-sm text-slate-500 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.06)]">
                         لا توجد جوائز مضافة حالياً. سيتم عرض الجوائز هنا فور إضافتها من فضيلة الشيخ.
                       </div>
                     ) : (
-                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                        {data.rewards.map((rw) => {
-                          const spendable = data.points.availableRewardsBalance ?? data.points.rewardsBalance ?? data.points.balance;
+                      <div className="space-y-4">
+                        {data.rewards.map((rw, idx) => {
+                          const gallery =
+                            rw.images && rw.images.length > 0
+                              ? rw.images
+                              : rw.image_url
+                              ? [rw.image_url]
+                              : [];
+                          const activeImgIdx = Math.min(cardImageIdx[rw.id] || 0, Math.max(0, gallery.length - 1));
+                          const activeImg = gallery[activeImgIdx] || null;
+                          const maxChances = Math.max(1, rw.max_chances_per_student ?? 3);
+                          const myUsed = rw.my_chances_used ?? 0;
+                          const myRemaining = rw.my_chances_remaining ?? Math.max(0, maxChances - myUsed);
+                          const totalClaims = rw.total_claims_count ?? 0;
+                          const totalLimit = rw.total_chances_limit ?? null;
+                          const isExclusiveOneChance = totalLimit === 1;
+                          const isTotalPoolFull = totalLimit !== null && totalClaims >= totalLimit;
+                          const hasWinner = (rw.winners?.length || 0) > 0;
+                          const insufficientPoints = spendable < rw.points_cost;
+                          const isClaiming = claimingRewardId === rw.id;
+
+                          const progressPct =
+                            totalLimit !== null
+                              ? Math.min(100, Math.round((totalClaims / totalLimit) * 100))
+                              : Math.min(100, Math.round((myUsed / maxChances) * 100));
+
+                          let ctaLabel = 'استخدم فرصة';
+                          let canClaim = true;
+                          if (challengeExpired || hasWinner) {
+                            ctaLabel = hasWinner ? 'تم إعلان الفائز' : 'انتهى التحدي';
+                            canClaim = false;
+                          } else if (rw.stock <= 0) {
+                            ctaLabel = 'نفدت الكمية';
+                            canClaim = false;
+                          } else if (isTotalPoolFull) {
+                            ctaLabel = isExclusiveOneChance ? 'تم حجز الفرصة 100%' : 'اكتملت الفرص المتاحة';
+                            canClaim = false;
+                          } else if (myRemaining <= 0) {
+                            ctaLabel = 'استنفدت فرصك';
+                            canClaim = false;
+                          } else if (insufficientPoints) {
+                            ctaLabel = 'رصيدك مش كفاية';
+                            canClaim = false;
+                          }
+
                           return (
-                            <div key={rw.id} className="rounded-2xl border border-slate-100 bg-[#F8FAFC] p-4 flex flex-col justify-between gap-3">
-                              <div>
-                                {rw.image_url && (
-                                  <img
-                                    src={rw.image_url}
-                                    alt={rw.title}
-                                    className="mb-3 h-40 w-full rounded-xl object-cover bg-white border border-slate-100"
-                                  />
-                                )}
-                                <div className="font-bold text-slate-900">{rw.title}</div>
-                                <p className="mt-1 text-xs text-slate-600">{rw.description}</p>
-                              </div>
-                              <div className="mt-2 flex items-center justify-between border-t border-slate-200/70 pt-3">
-                                <span className="font-mono-num text-sm font-bold text-amber-700">
-                                  {rw.points_cost} نقطة · المتاح: {rw.stock}
-                                </span>
-                                <button
-                                  type="button"
-                                  disabled={spendable < rw.points_cost || rw.stock <= 0}
-                                  onClick={() => handleRequestReward(rw.id)}
-                                  className="rounded-lg bg-[#00A8E8] px-3 py-1.5 text-xs font-bold text-white hover:bg-[#0094CD] disabled:opacity-40 cursor-pointer"
-                                >
-                                  طلب المكافأة
-                                </button>
+                            <div
+                              key={rw.id}
+                              style={{ animationDelay: `${Math.min(idx * 60, 360)}ms` }}
+                              className="animate-fade-slide-up el-card-hover rounded-[26px] border border-white bg-white p-4 sm:p-5 shadow-[0_10px_32px_-12px_rgba(15,23,42,0.08)]"
+                            >
+                              <div className="flex flex-col sm:flex-row items-stretch gap-4 sm:gap-5">
+                                {/* Right Thumbnail Tile (matching reference layout) */}
+                                <div className="relative w-full sm:w-44 h-40 shrink-0 overflow-hidden rounded-2xl bg-[#F4F8FB] border border-slate-100 flex items-center justify-center group">
+                                  {/* Top-Right Stock Pill */}
+                                  <span className="absolute top-2.5 right-2.5 z-10 rounded-full bg-[#8D9916] px-2.5 py-0.5 text-[11px] font-extrabold text-white shadow-xs">
+                                    {rw.stock === 1 ? '1 جائزة' : `${rw.stock} جوائز`}
+                                  </span>
+
+                                  {/* Top-Left Multi-image count badge */}
+                                  {gallery.length > 1 && (
+                                    <span className="absolute top-2.5 left-2.5 z-10 inline-flex items-center gap-1 rounded-full bg-slate-900/75 px-2 py-0.5 text-[10px] font-bold text-white">
+                                      <ImageIcon className="h-3 w-3" />
+                                      {activeImgIdx + 1}/{gallery.length}
+                                    </span>
+                                  )}
+
+                                  {activeImg ? (
+                                    <img
+                                      src={activeImg}
+                                      alt={rw.title}
+                                      referrerPolicy="no-referrer"
+                                      onClick={() =>
+                                        setRewardGalleryModal({
+                                          title: rw.title,
+                                          images: gallery,
+                                          index: activeImgIdx,
+                                        })
+                                      }
+                                      className="h-full w-full object-contain p-2 transition-transform duration-300 group-hover:scale-105 cursor-pointer"
+                                    />
+                                  ) : (
+                                    <div className="flex flex-col items-center justify-center text-sky-400">
+                                      <Gift className="h-12 w-12 animate-float-slow" />
+                                      <span className="mt-1 text-[11px] font-bold text-slate-400">هدية مميزة</span>
+                                    </div>
+                                  )}
+
+                                  {/* Quick Prev/Next Dots when multiple photos exist */}
+                                  {gallery.length > 1 && (
+                                    <div className="absolute bottom-2.5 right-2.5 z-10 flex items-center gap-1 rounded-full bg-white/90 px-2 py-1 shadow-xs">
+                                      {gallery.map((_, imgIdx) => (
+                                        <button
+                                          key={imgIdx}
+                                          type="button"
+                                          aria-label={`صورة ${imgIdx + 1}`}
+                                          onClick={() =>
+                                            setCardImageIdx((prev) => ({ ...prev, [rw.id]: imgIdx }))
+                                          }
+                                          className={`h-2 rounded-full transition-all cursor-pointer ${
+                                            imgIdx === activeImgIdx ? 'w-4 bg-[#00A8E8]' : 'w-2 bg-slate-300'
+                                          }`}
+                                        />
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {/* Magnifying Glass Lightbox Button */}
+                                  {gallery.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setRewardGalleryModal({
+                                          title: rw.title,
+                                          images: gallery,
+                                          index: activeImgIdx,
+                                        })
+                                      }
+                                      title="معاينة صور الجائزة"
+                                      className="el-btn-press absolute bottom-2.5 left-2.5 z-10 flex h-8 w-8 items-center justify-center rounded-full bg-white text-[#0086BA] shadow-md border border-slate-100 hover:bg-sky-50 cursor-pointer"
+                                    >
+                                      <ZoomIn className="h-4 w-4" />
+                                    </button>
+                                  )}
+                                </div>
+
+                                {/* Left Details & Actions Column */}
+                                <div className="flex flex-1 flex-col justify-between gap-3">
+                                  {/* Title + Points Cost Badge */}
+                                  <div className="flex flex-wrap items-start justify-between gap-2">
+                                    <div>
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <h3 className="text-base sm:text-lg font-extrabold text-slate-900">
+                                          {rw.title}
+                                        </h3>
+                                        {isExclusiveOneChance && (
+                                          <span className="rounded-full bg-gradient-to-l from-amber-500 to-orange-500 px-2.5 py-0.5 text-[10px] font-extrabold text-white shadow-2xs">
+                                            فرصة واحدة · مضمونة 100%
+                                          </span>
+                                        )}
+                                      </div>
+                                      {rw.description && (
+                                        <p className="mt-0.5 text-xs text-slate-500">{rw.description}</p>
+                                      )}
+                                    </div>
+
+                                    <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-200/80 bg-[#FFF8E6] px-3 py-1 text-xs font-extrabold text-amber-800 shrink-0">
+                                      <Coins className="h-3.5 w-3.5 text-amber-500" />
+                                      <span className="font-mono-num">{rw.points_cost}</span>
+                                      <span>لكل فرصة</span>
+                                    </span>
+                                  </div>
+
+                                  {/* Remaining Chances + Progress Bar */}
+                                  <div className="space-y-1.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold">
+                                      <span className="text-slate-600">
+                                        {myRemaining > 0 && !isTotalPoolFull ? (
+                                          <>
+                                            ليك{' '}
+                                            <span className="font-mono-num text-[#0086BA]">{myRemaining}</span>{' '}
+                                            فرصة
+                                          </>
+                                        ) : (
+                                          <span className="text-slate-500">
+                                            {isTotalPoolFull ? 'اكتمل عدد الفرص المسموح' : 'استنفدت فرصك'}
+                                          </span>
+                                        )}
+                                        {myUsed > 0 && (
+                                          <span className="mr-2 text-[11px] text-emerald-700">
+                                            (شاركت بـ <span className="font-mono-num">{myUsed}</span>{' '}
+                                            {myUsed === 1 ? 'فرصة' : 'فرص'})
+                                          </span>
+                                        )}
+                                      </span>
+                                      <span className="font-mono-num text-[11px] text-slate-400">
+                                        {totalLimit !== null
+                                          ? `إجمالي المشاركات: ${totalClaims} / ${totalLimit}`
+                                          : `الحد لكل طالب: ${maxChances} · المشاركات: ${totalClaims}`}
+                                      </span>
+                                    </div>
+                                    <div className="h-2.5 w-full overflow-hidden rounded-full bg-[#EEF2F6]">
+                                      <div
+                                        className="h-full rounded-full bg-gradient-to-l from-[#00A8E8] to-[#8D9916] transition-all duration-500"
+                                        style={{ width: `${Math.max(myUsed > 0 || totalClaims > 0 ? 8 : 0, progressPct)}%` }}
+                                      />
+                                    </div>
+                                  </div>
+
+                                  {/* Visible Claimers Strip so other students see who claimed chances */}
+                                  {rw.claimers && rw.claimers.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-1.5 rounded-xl bg-[#F8FAFC] border border-slate-100 px-3 py-2 text-[11px]">
+                                      <span className="font-extrabold text-slate-600">
+                                        الطلاب المشاركون في هذه الجائزة:
+                                      </span>
+                                      {rw.claimers.map((cl) => (
+                                        <span
+                                          key={cl.studentId}
+                                          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-bold ${
+                                            cl.isSelf
+                                              ? 'bg-sky-100 text-[#0077A8] border border-sky-200'
+                                              : 'bg-white text-slate-700 border border-slate-200'
+                                          }`}
+                                        >
+                                          <span>{cl.isSelf ? `${cl.studentName} (أنت)` : cl.studentName}</span>
+                                          <span className="font-mono-num text-[10px] text-amber-700">
+                                            · {cl.chancesCount} {cl.chancesCount === 1 ? 'فرصة' : 'فرص'}
+                                          </span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {/* Winner Strip on the Card after random draw */}
+                                  {rw.winners && rw.winners.length > 0 && (
+                                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/90 px-3 py-2 text-xs font-extrabold text-amber-950">
+                                      <Crown className="h-4 w-4 text-amber-600 shrink-0" />
+                                      <span>الفائز بعد الراندوم:</span>
+                                      {rw.winners.map((w) => (
+                                        <span
+                                          key={w.studentId}
+                                          className="rounded-full bg-white border border-amber-200 px-2.5 py-0.5 text-emerald-800"
+                                        >
+                                          {w.studentName} ({w.chancesCount}/{w.totalPoolChances} فرصة)
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+
+                                  {/* Full-width Olive CTA Pill */}
+                                  <button
+                                    type="button"
+                                    disabled={!canClaim || isClaiming}
+                                    onClick={() => void handleRequestReward(rw.id)}
+                                    className={`el-btn-press w-full rounded-full py-2.5 text-xs sm:text-sm font-extrabold transition cursor-pointer ${
+                                      canClaim
+                                        ? 'bg-gradient-to-l from-[#94A115] to-[#7F8B11] text-white shadow-[0_8px_18px_-6px_rgba(141,153,22,0.55)] hover:brightness-105'
+                                        : 'bg-[#EEF2F6] text-slate-500 cursor-not-allowed'
+                                    }`}
+                                  >
+                                    {isClaiming ? 'جاري تسجيل فرصتك...' : ctaLabel}
+                                  </button>
+                                </div>
                               </div>
                             </div>
                           );
                         })}
                       </div>
                     )}
-                  </div>
 
-                  {data.rewardRequests.length > 0 && (
-                    <div className="rounded-xl border border-slate-200 bg-white p-6">
-                      <h3 className="text-base font-bold text-slate-900 mb-3">طلباتي السابقة</h3>
-                      <div className="divide-y divide-slate-100 text-sm">
-                        {data.rewardRequests.map((rr) => (
-                          <div key={rr.id} className="py-2.5 flex items-center justify-between">
-                            <div>
-                              <span className="font-medium">{rr.reward_title}</span> ·{' '}
-                              <span className="font-mono-num text-xs text-slate-500">{rr.points_cost} نقطة</span>
+                    {/* My Chances History */}
+                    {data.rewardRequests.length > 0 && (
+                      <div className="rounded-3xl border border-slate-100 bg-white p-5 shadow-[0_8px_28px_-12px_rgba(15,23,42,0.06)]">
+                        <h3 className="text-sm font-extrabold text-slate-900 mb-3">
+                          سجل الفرص التي اشتريتها ({data.rewardRequests.length})
+                        </h3>
+                        <div className="divide-y divide-slate-100 text-xs">
+                          {data.rewardRequests.slice(0, 12).map((rr) => (
+                            <div key={rr.id} className="py-2.5 flex items-center justify-between gap-2">
+                              <div>
+                                <span className="font-bold text-slate-800">{rr.reward_title}</span> ·{' '}
+                                <span className="font-mono-num text-amber-700">{rr.points_cost} نقطة</span>
+                              </div>
+                              <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700">
+                                {rr.status === 'pending' && 'قيد المراجعة'}
+                                {rr.status === 'approved' && 'مؤكدة داخل السحب ✓'}
+                                {rr.status === 'rejected' && 'مرفوض'}
+                              </span>
                             </div>
-                            <span className="text-xs font-semibold">
-                              {rr.status === 'pending' && 'قيد المراجعة'}
-                              {rr.status === 'approved' && 'معتمد'}
-                              {rr.status === 'rejected' && 'مرفوض'}
-                            </span>
-                          </div>
-                        ))}
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  )}
-                </div>
-              )}
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* INTERNAL SUPPORT CHAT */}
               {activeTab === 'support' && (
@@ -1237,9 +1824,9 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
 
               {/* NOTIFICATIONS */}
               {activeTab === 'notifications' && (
-                <div className="rounded-xl border border-slate-200 bg-white p-6">
+                <div className="el-card-hover rounded-[24px] border border-slate-100 bg-white p-6 shadow-[0_10px_32px_-12px_rgba(15,23,42,0.06)]">
                   <div className="flex items-center justify-between mb-4">
-                    <h2 className="text-base font-bold text-slate-900">الإشعارات</h2>
+                    <h2 className="text-base font-extrabold text-slate-900">الإشعارات</h2>
                     <button
                       type="button"
                       onClick={handleMarkNotificationsRead}
@@ -1382,91 +1969,98 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
                   </div>
                 </form>
               )}
-            </>
+            </div>
           )}
         </main>
 
-        {/* Left Floating Calm Stats Rail (matching reference screenshot) */}
+        {/* Left Floating Calm Stats Rail (matching El-Khetta reference) */}
         {data && (
           <aside className="w-full xl:w-64 shrink-0 p-4 sm:px-6 lg:p-6 lg:pr-0">
-            <div className="rounded-3xl bg-white p-4 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.06)] border border-white space-y-3.5 sticky top-6">
+            <div className="animate-fade-slide-up rounded-[26px] bg-white p-4 shadow-[0_12px_34px_-10px_rgba(15,23,42,0.08)] border border-white space-y-3.5 sticky top-6">
               <div className="grid grid-cols-2 gap-2.5">
-                <div className="flex items-center justify-between rounded-2xl bg-[#F8FAFC] p-3">
+                <div className="el-card-hover flex items-center justify-between rounded-2xl bg-[#F8FAFC] border border-slate-100/80 p-3">
                   <div>
                     <div className="font-mono-num text-sm font-extrabold text-amber-600">
                       {data.points.leaderboardBalance ?? data.points.balance}
                     </div>
                     <div className="text-[11px] font-semibold text-slate-500">نقاط الليدر بورد</div>
                   </div>
-                  <Trophy className="h-5 w-5 text-amber-500" />
+                  <Trophy className="h-5 w-5 text-amber-500 shrink-0" />
                 </div>
 
-                <div className="flex items-center justify-between rounded-2xl bg-[#F8FAFC] p-3">
+                <div className="el-card-hover flex items-center justify-between rounded-2xl bg-[#F8FAFC] border border-slate-100/80 p-3">
                   <div>
                     <div className="font-mono-num text-sm font-extrabold text-emerald-600">
                       {data.points.rewardsBalance ?? data.points.balance}
                     </div>
                     <div className="text-[11px] font-semibold text-slate-500">نقاط الجوائز</div>
                   </div>
-                  <Gift className="h-5 w-5 text-emerald-500" />
+                  <Gift className="h-5 w-5 text-emerald-500 shrink-0" />
                 </div>
 
-                <div className="flex items-center justify-between rounded-2xl bg-[#F8FAFC] p-3">
+                <div className="el-card-hover flex items-center justify-between rounded-2xl bg-[#F8FAFC] border border-slate-100/80 p-3">
                   <div>
                     <div className="font-mono-num text-sm font-extrabold text-sky-600">
                       +{data.points.memorizationPoints}
                     </div>
                     <div className="text-[11px] font-semibold text-slate-500">الحفظ</div>
                   </div>
-                  <Sparkles className="h-5 w-5 text-sky-500" />
+                  <Sparkles className="h-5 w-5 text-sky-500 shrink-0" />
                 </div>
 
-                <div className="flex items-center justify-between rounded-2xl bg-[#F8FAFC] p-3">
+                <div className="el-card-hover flex items-center justify-between rounded-2xl bg-[#F8FAFC] border border-slate-100/80 p-3">
                   <div>
                     <div className="font-mono-num text-sm font-extrabold text-orange-600">
                       {presentCount}
                     </div>
                     <div className="text-[11px] font-semibold text-slate-500">أيام حضور</div>
                   </div>
-                  <Flame className="h-5 w-5 text-orange-500" />
+                  <Flame className="h-5 w-5 text-orange-500 shrink-0" />
                 </div>
               </div>
 
-              <div className="pt-1">
-                <div className="mb-2 flex items-center justify-center gap-1 text-[11px] font-bold text-slate-500">
-                  <Sparkles className="h-3.5 w-3.5 text-rose-400" />
-                  إنجازي اليومي
+              <div className="pt-1 border-t border-slate-100">
+                <div className="my-2.5 flex items-center justify-center gap-1.5 text-[11px] font-extrabold text-slate-600">
+                  <Target className="h-3.5 w-3.5 text-[#A63A79]" />
+                  <span>إنجازي وقدراتي</span>
                 </div>
+
                 <button
                   type="button"
                   onClick={() => setActiveTab('rewards')}
-                  className="flex w-full items-center justify-between rounded-2xl bg-gradient-to-l from-[#FDE68A] via-[#FCD34D] to-[#FBBF24] p-3.5 text-right shadow-xs transition hover:opacity-95 cursor-pointer"
+                  className="el-btn-press el-card-hover flex w-full items-center justify-between gap-2 rounded-2xl bg-gradient-to-l from-[#FCD34D] via-[#FBBF24] to-[#F59E0B] p-3.5 text-right shadow-[0_10px_24px_-8px_rgba(245,158,11,0.45)] cursor-pointer"
                 >
-                  <div>
-                    <div className="text-xs font-extrabold text-amber-950">كتالوج المكافآت</div>
-                    <div className="text-[11px] font-semibold text-amber-900/90">
-                      {data.rewards.length} جوائز متاحة
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/85 text-amber-700 shadow-2xs">
+                      <Gift className="h-4 w-4 animate-float-slow" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-extrabold text-amber-950 truncate">كتالوج المكافآت</div>
+                      <div className="text-[11px] font-bold text-amber-950/80">تحدي الهدايا</div>
                     </div>
                   </div>
-                  <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-white/75 text-amber-700">
-                    <Gift className="h-4 w-4" />
-                  </div>
+                  <span className="flex h-7 min-w-7 shrink-0 items-center justify-center rounded-full bg-white px-2 font-mono-num text-xs font-extrabold text-amber-900 shadow-2xs">
+                    {data.rewards.length}
+                  </span>
                 </button>
 
                 <button
                   type="button"
                   onClick={() => setActiveTab('leaderboard')}
-                  className="mt-2.5 flex w-full items-center justify-between rounded-2xl border border-sky-100 bg-[#F0F9FF] p-3.5 text-right transition hover:bg-[#E1F4FD] cursor-pointer"
+                  className="el-btn-press el-card-hover mt-2.5 flex w-full items-center justify-between gap-2 rounded-2xl border border-sky-100 bg-[#F0F9FF] p-3.5 text-right hover:bg-[#E1F4FD] cursor-pointer"
                 >
-                  <div>
-                    <div className="text-xs font-extrabold text-slate-900">لوحة الشرف والترتيب</div>
-                    <div className="text-[11px] font-semibold text-[#0086BA]">
-                      ترتيب جميع طلاب المنصة
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white text-amber-600 shadow-2xs">
+                      <Trophy className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-xs font-extrabold text-slate-900 truncate">لوحة الشرف والترتيب</div>
+                      <div className="text-[11px] font-semibold text-[#0086BA] truncate">
+                        ترتيب جميع طلاب المنصة
+                      </div>
                     </div>
                   </div>
-                  <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-white text-amber-600">
-                    <Trophy className="h-4 w-4" />
-                  </div>
+                  <ArrowLeft className="h-3.5 w-3.5 text-[#0086BA] shrink-0" />
                 </button>
               </div>
             </div>
@@ -1498,6 +2092,96 @@ export const StudentDashboard: React.FC<StudentDashboardProps> = ({
             onClose={() => setShowTourVideo(false)}
           />
         </Suspense>
+      )}
+
+      {/* Multi-Image Reward Lightbox Gallery */}
+      {rewardGalleryModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-xs"
+          onClick={() => setRewardGalleryModal(null)}
+        >
+          <div
+            className="animate-pop-in relative w-full max-w-2xl rounded-3xl bg-white p-4 sm:p-5 shadow-2xl space-y-3"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div>
+                <h3 className="text-sm sm:text-base font-extrabold text-slate-900">
+                  {rewardGalleryModal.title}
+                </h3>
+                <p className="text-[11px] text-slate-500 font-mono-num">
+                  صورة {rewardGalleryModal.index + 1} من {rewardGalleryModal.images.length}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRewardGalleryModal(null)}
+                className="rounded-full bg-slate-100 p-2 text-slate-600 hover:bg-slate-200 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="relative flex h-72 sm:h-96 items-center justify-center overflow-hidden rounded-2xl bg-[#F4F8FB]">
+              <img
+                src={rewardGalleryModal.images[rewardGalleryModal.index]}
+                alt={rewardGalleryModal.title}
+                referrerPolicy="no-referrer"
+                className="max-h-full max-w-full object-contain"
+              />
+              {rewardGalleryModal.images.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRewardGalleryModal((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              index: (prev.index - 1 + prev.images.length) % prev.images.length,
+                            }
+                          : null
+                      )
+                    }
+                    className="absolute right-3 flex h-9 w-9 items-center justify-center rounded-full bg-white/95 text-slate-800 shadow-md hover:bg-white cursor-pointer"
+                  >
+                    <ChevronRight className="h-5 w-5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRewardGalleryModal((prev) =>
+                        prev ? { ...prev, index: (prev.index + 1) % prev.images.length } : null
+                      )
+                    }
+                    className="absolute left-3 flex h-9 w-9 items-center justify-center rounded-full bg-white/95 text-slate-800 shadow-md hover:bg-white cursor-pointer"
+                  >
+                    <ChevronLeft className="h-5 w-5" />
+                  </button>
+                </>
+              )}
+            </div>
+
+            {rewardGalleryModal.images.length > 1 && (
+              <div className="flex items-center justify-center gap-2 overflow-x-auto py-1">
+                {rewardGalleryModal.images.map((img, i) => (
+                  <button
+                    key={i}
+                    type="button"
+                    onClick={() =>
+                      setRewardGalleryModal((prev) => (prev ? { ...prev, index: i } : null))
+                    }
+                    className={`h-14 w-14 shrink-0 overflow-hidden rounded-xl border-2 transition cursor-pointer ${
+                      i === rewardGalleryModal.index ? 'border-[#00A8E8] shadow-sm' : 'border-slate-200 opacity-70'
+                    }`}
+                  >
+                    <img src={img} alt="" className="h-full w-full object-cover" />
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );

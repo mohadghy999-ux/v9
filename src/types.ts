@@ -177,6 +177,7 @@ export interface PlatformSettings {
   ai_allow_admin_operations: number;
   ai_system_rules: string;
   maintenance_mode: number;
+  rewards_challenge_end_at?: string | null;
   updated_at: string;
 }
 

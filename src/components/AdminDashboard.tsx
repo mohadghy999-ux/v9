@@ -2,6 +2,7 @@ import React, { lazy, Suspense, useCallback, useEffect, useRef, useState } from 
 import {
   Activity,
   AlertTriangle,
+  ArrowLeft,
   ArrowLeftRight,
   Award,
   Bell,
@@ -10,13 +11,18 @@ import {
   CalendarCheck,
   CheckCircle2,
   ClipboardList,
+  Clock,
+  Crown,
   Database,
+  Dices,
+  Edit3,
   Eye,
   FileBarChart,
   Film,
   FolderKanban,
   Gift,
   GraduationCap,
+  Hourglass,
   Image as ImageIcon,
   LifeBuoy,
   Lock,
@@ -32,7 +38,7 @@ import {
   Settings,
   Shield,
   ShieldCheck,
-  Sliders,
+  Sparkles,
   Target,
   Trash2,
   Trophy,
@@ -120,7 +126,6 @@ type AdminSection =
   | 'troubleshooting'
   | 'database'
   | 'ai_management'
-  | 'ai_permissions'
   | 'ai_student_chats'
   | 'rewards'
   | 'points'
@@ -195,15 +200,56 @@ interface AdminOverviewData {
   }>;
   settings: PlatformSettings;
   holidays: Array<{ id: number; holiday_date: string; title: string }>;
-  rewards: Array<{ id: number; title: string; description: string; points_cost: number; stock: number; image_url?: string | null }>;
+  rewards: Array<{
+    id: number;
+    title: string;
+    description: string;
+    points_cost: number;
+    stock: number;
+    image_url?: string | null;
+    images?: string[];
+    max_chances_per_student?: number;
+    total_chances_limit?: number | null;
+    total_claims_count?: number;
+    claimers?: Array<{
+      studentId: number;
+      studentName: string;
+      studentCode: string;
+      chancesCount: number;
+      probabilityPct: number;
+    }>;
+    winners?: Array<{
+      studentId: number;
+      studentName: string;
+      studentCode: string | null;
+      chancesCount: number;
+      totalPoolChances: number;
+      drawnBy: string;
+      drawnAt: string;
+    }>;
+  }>;
   rewardRequests: Array<{
     id: number;
+    reward_id?: number;
+    student_id?: number;
     student_name: string;
     student_code: string;
     reward_title: string;
     points_cost: number;
     status: string;
     created_at: string;
+  }>;
+  rewardWinners?: Array<{
+    id: number;
+    reward_id: number;
+    student_id: number;
+    student_name: string;
+    student_code: string | null;
+    reward_title: string;
+    chances_count: number;
+    total_pool_chances: number;
+    drawn_by: string;
+    drawn_at: string;
   }>;
   todayAttendance: Array<{
     id: number;
@@ -367,7 +413,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [selectedAiChatStudentId, setSelectedAiChatStudentId] = useState<number | null>(null);
   const [loadingAiChats, setLoadingAiChats] = useState(false);
   const [aiChatSearch, setAiChatSearch] = useState('');
-  const [zoomedAiImage, setZoomedAiImage] = useState<string | null>(null);
   const hasLoadedOverviewRef = useRef(false);
   const lastOverviewAtRef = useRef(0);
 
@@ -428,9 +473,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     title: '',
     description: '',
     pointsCost: '100',
-    stock: '10',
-    imageUrl: '',
+    stock: '1',
+    maxChancesPerStudent: '3',
+    totalChancesLimit: '',
+    images: [] as string[],
   });
+  const [editingRewardId, setEditingRewardId] = useState<number | null>(null);
+  const [editRewardForm, setEditRewardForm] = useState({
+    title: '',
+    description: '',
+    pointsCost: '100',
+    stock: '1',
+    maxChancesPerStudent: '3',
+    totalChancesLimit: '',
+    images: [] as string[],
+  });
+  const [challengeDaysInput, setChallengeDaysInput] = useState('15');
+  const [challengeDatetimeInput, setChallengeDatetimeInput] = useState('');
+  const [resetWinnersOnDuration, setResetWinnersOnDuration] = useState(false);
+  const [savingDuration, setSavingDuration] = useState(false);
+  const [drawingRewardId, setDrawingRewardId] = useState<number | 'all' | null>(null);
   const [showNotifModal, setShowNotifModal] = useState(false);
   const [notifForm, setNotifForm] = useState({ targetType: 'students', studentId: '', title: '', body: '' });
 
@@ -477,6 +539,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return base.toISOString().slice(0, 10);
   };
 
+  const adminOverviewCacheKey = `dar_adm_ov_v1_${session.role}_${session.user?.id || 'team'}`;
+
   const loadOverview = useCallback(async (silent = false) => {
     if (!silent) {
       setError(null);
@@ -486,6 +550,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       hasLoadedOverviewRef.current = true;
       lastOverviewAtRef.current = Date.now();
       setData(ov);
+      try {
+        sessionStorage.setItem(adminOverviewCacheKey, JSON.stringify(ov));
+      } catch {
+        // Ignore storage quota errors
+      }
       setSelectedWirdStudent((prev) => (prev ? ov.students.find((s) => s.id === prev.id) || prev : null));
       if (!settingsDirtyRef.current) {
         setSettingsDraft(ov.settings);
@@ -501,11 +570,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [adminOverviewCacheKey]);
 
   useEffect(() => {
-    void loadOverview(hasLoadedOverviewRef.current);
-  }, [loadOverview, realtimeTick]);
+    let hydrated: AdminOverviewData | null = null;
+    try {
+      const raw = sessionStorage.getItem(adminOverviewCacheKey);
+      if (raw) {
+        hydrated = JSON.parse(raw) as AdminOverviewData;
+      }
+    } catch {
+      hydrated = null;
+    }
+
+    if (hydrated && hydrated.stats) {
+      hasLoadedOverviewRef.current = true;
+      setData(hydrated);
+      setLoading(false);
+      if (!settingsDirtyRef.current && hydrated.settings) {
+        setSettingsDraft(hydrated.settings);
+      }
+      if (!attDateInitializedRef.current && hydrated.stats.todayCairo) {
+        attDateInitializedRef.current = true;
+        setAttForm((prev) => (prev.attendanceDate ? prev : { ...prev, attendanceDate: hydrated!.stats.todayCairo }));
+      }
+    }
+    void loadOverview(Boolean(hydrated) || hasLoadedOverviewRef.current);
+  }, [adminOverviewCacheKey, loadOverview, realtimeTick]);
 
   useEffect(() => {
     if ((isTeam || isSheikh) && section === 'database') {
@@ -563,7 +654,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     if (!isTeam) return;
-    if (section === 'ai_student_chats' || section === 'ai_management' || section === 'ai_permissions') {
+    if (section === 'ai_student_chats' || section === 'ai_management') {
       void loadStudentAiChats();
     }
   }, [isTeam, section, realtimeTick, loadStudentAiChats]);
@@ -1199,31 +1290,162 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleRewardImageChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (file.size > 2.5 * 1024 * 1024) {
-      setError('حجم الصورة كبير جداً. الحد الأقصى 2.5 ميجابايت.');
+  const handleRewardImagesUpload = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    mode: 'create' | 'edit'
+  ) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0) return;
+
+    const existingCount = mode === 'create' ? rewardForm.images.length : editRewardForm.images.length;
+    const remainingSlots = Math.max(0, 6 - existingCount);
+    if (remainingSlots <= 0) {
+      setError('الحد الأقصى 6 صور لكل هدية.');
       return;
     }
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        setRewardForm((prev) => ({ ...prev, imageUrl: reader.result as string }));
+
+    const picked = files.slice(0, remainingSlots);
+    const dataUrls: string[] = [];
+    for (const file of picked) {
+      if (file.size > 2.5 * 1024 * 1024) {
+        setError('حجم إحدى الصور يتجاوز 2.5 ميجابايت.');
+        continue;
       }
-    };
-    reader.readAsDataURL(file);
+      const result = await new Promise<string | null>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(file);
+      });
+      if (result) dataUrls.push(result);
+    }
+
+    if (dataUrls.length === 0) return;
+    if (mode === 'create') {
+      setRewardForm((prev) => ({ ...prev, images: [...prev.images, ...dataUrls].slice(0, 6) }));
+    } else {
+      setEditRewardForm((prev) => ({ ...prev, images: [...prev.images, ...dataUrls].slice(0, 6) }));
+    }
   };
 
   const handleCreateReward = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      await apiRequest('/api/admin/rewards', { method: 'POST', body: JSON.stringify(rewardForm) });
-      setRewardForm({ title: '', description: '', pointsCost: '100', stock: '10', imageUrl: '' });
-      showSuccess('تمت إضافة المكافأة.');
+      await apiRequest('/api/admin/rewards', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: rewardForm.title,
+          description: rewardForm.description,
+          pointsCost: Number(rewardForm.pointsCost) || 100,
+          stock: Number(rewardForm.stock) || 1,
+          maxChancesPerStudent: Number(rewardForm.maxChancesPerStudent) || 3,
+          totalChancesLimit: rewardForm.totalChancesLimit.trim()
+            ? Number(rewardForm.totalChancesLimit)
+            : null,
+          images: rewardForm.images,
+        }),
+      });
+      setRewardForm({
+        title: '',
+        description: '',
+        pointsCost: '100',
+        stock: '1',
+        maxChancesPerStudent: '3',
+        totalChancesLimit: '',
+        images: [],
+      });
+      showSuccess('تمت إضافة الجائزة بنجاح وتحديث لوحة الطلاب.');
       await loadOverview();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر إضافة المكافأة.');
+    }
+  };
+
+  const handleSaveEditReward = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingRewardId) return;
+    try {
+      await apiRequest(`/api/admin/rewards/${editingRewardId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          title: editRewardForm.title,
+          description: editRewardForm.description,
+          pointsCost: Number(editRewardForm.pointsCost) || 100,
+          stock: Number(editRewardForm.stock) || 1,
+          maxChancesPerStudent: Number(editRewardForm.maxChancesPerStudent) || 3,
+          totalChancesLimit: editRewardForm.totalChancesLimit.trim()
+            ? Number(editRewardForm.totalChancesLimit)
+            : null,
+          images: editRewardForm.images,
+        }),
+      });
+      setEditingRewardId(null);
+      showSuccess('تم تحديث بيانات الهدية والفرص والصور بنجاح.');
+      await loadOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر تعديل الجائزة.');
+    }
+  };
+
+  const handleSaveChallengeDuration = async (opts: {
+    durationDays?: number;
+    endNow?: boolean;
+    useDatetime?: boolean;
+  }) => {
+    if (!isSheikh) return;
+    setSavingDuration(true);
+    setError(null);
+    try {
+      const payload: Record<string, unknown> = {
+        resetWinners: resetWinnersOnDuration && !opts.endNow,
+      };
+      if (opts.endNow) {
+        payload.endNow = true;
+      } else if (opts.useDatetime && challengeDatetimeInput) {
+        payload.rewardsChallengeEndAt = new Date(challengeDatetimeInput).toISOString();
+      } else {
+        payload.durationDays = opts.durationDays ?? Math.max(1, Number(challengeDaysInput) || 15);
+      }
+      await apiRequest('/api/admin/rewards/challenge-duration', {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      setResetWinnersOnDuration(false);
+      showSuccess(
+        opts.endNow
+          ? 'تم إنهاء تحدي الجوائز وإعلان الفائزين بالسحب العشوائي!'
+          : 'تم تحديث مدة الجوائز بنجاح وتزامن العداد التنازلي للطلاب.'
+      );
+      await loadOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر تحديث مدة الجوائز.');
+    } finally {
+      setSavingDuration(false);
+    }
+  };
+
+  const handleRunRandomDraw = async (rewardId?: number, redraw = false) => {
+    setDrawingRewardId(rewardId ?? 'all');
+    setError(null);
+    try {
+      const res = await apiRequest<{ ok: boolean; drawn: Array<{ rewardTitle: string }> }>(
+        '/api/admin/rewards/draw',
+        {
+          method: 'POST',
+          body: JSON.stringify({ ...(rewardId ? { rewardId } : {}), redraw }),
+        }
+      );
+      showSuccess(
+        res.drawn.length > 0
+          ? `تم إجراء السحب العشوائي الموزون وإعلان الفائزين (${res.drawn.length} هدايا)!`
+          : 'لا توجد فرص غير مسحوبة حالياً — أعد السحب أو انتظر مشاركة الطلاب.'
+      );
+      await loadOverview();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر إجراء السحب العشوائي.');
+    } finally {
+      setDrawingRewardId(null);
     }
   };
 
@@ -1339,7 +1561,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     ...(isTeam ? [{ id: 'student_access' as AdminSection, label: 'معاينة حساب طالب', icon: <Eye className="h-4 w-4" /> }] : []),
     ...(isTeam ? [{ id: 'troubleshooting' as AdminSection, label: 'تشخيص وإصلاح المنصة', icon: <Wrench className="h-4 w-4" /> }] : []),
     ...(isTeam ? [{ id: 'database' as AdminSection, label: 'حالة قاعدة البيانات', icon: <Database className="h-4 w-4" /> }] : []),
-    ...(isTeam ? [{ id: 'ai_permissions' as AdminSection, label: 'صلاحيات الذكاء الاصطناعي', icon: <Sliders className="h-4 w-4" /> }] : []),
     ...(isTeam ? [{ id: 'ai_student_chats' as AdminSection, label: 'محادثات الطلاب مع AI', icon: <Bot className="h-4 w-4" /> }] : []),
     ...(isTeam ? [{ id: 'reports' as AdminSection, label: 'التقارير والإحصائيات', icon: <FileBarChart className="h-4 w-4" /> }] : []),
     ...(isTeam ? [{ id: 'audit' as AdminSection, label: 'سجل التدقيق', icon: <Shield className="h-4 w-4" /> }] : []),
@@ -1383,7 +1604,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <button
               type="button"
               onClick={() => setShowTourVideo(true)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-sky-600 px-3.5 py-1.5 text-xs font-bold text-white hover:bg-sky-700 whitespace-nowrap shrink-0 cursor-pointer"
+              className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-gradient-to-l from-[#00A8E8] to-[#0086BA] px-3.5 py-1.5 text-xs font-bold text-white shadow-[0_6px_14px_-4px_rgba(0,168,232,0.4)] hover:brightness-105 whitespace-nowrap shrink-0 cursor-pointer"
               title="فيديو شرح المنصة بالذكاء الاصطناعي"
             >
               <Film className="h-3.5 w-3.5" />
@@ -1395,7 +1616,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setShowNotifModal(true)}
-                className="relative rounded-full border border-slate-200/80 bg-white p-2 text-amber-500 shadow-xs hover:bg-amber-50 cursor-pointer"
+                className="el-btn-press relative rounded-full border border-slate-200/80 bg-white p-2 text-amber-500 shadow-xs hover:bg-amber-50 cursor-pointer"
                 title="إرسال إشعار"
               >
                 <Bell className="h-4 w-4" />
@@ -1409,7 +1630,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 disabled={maintenanceToggling}
                 onClick={() => handleTogglePlatformLock(!Boolean(data.settings.maintenance_mode))}
-                className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-bold transition cursor-pointer disabled:opacity-50 ${
+                className={`el-btn-press inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-bold transition cursor-pointer disabled:opacity-50 ${
                   data.settings.maintenance_mode
                     ? 'bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs'
                     : 'bg-rose-600 text-white hover:bg-rose-700 shadow-xs'
@@ -1433,7 +1654,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <button
               type="button"
               onClick={() => void loadOverview(false)}
-              className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              className="el-btn-press inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
             >
               <RefreshCw className="h-3.5 w-3.5 text-sky-500" />
               تحديث
@@ -1441,7 +1662,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <button
               type="button"
               onClick={() => setShowSwitcher(true)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-violet-50 border border-violet-200 px-3.5 py-1.5 text-xs font-bold text-violet-800 hover:bg-violet-100 whitespace-nowrap shrink-0 cursor-pointer"
+              className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-violet-50 border border-violet-200 px-3.5 py-1.5 text-xs font-bold text-violet-800 hover:bg-violet-100 whitespace-nowrap shrink-0 cursor-pointer"
               title="تبديل الحساب أو إضافة حساب على نفس الجهاز"
             >
               <ArrowLeftRight className="h-3.5 w-3.5" />
@@ -1450,7 +1671,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <button
               type="button"
               onClick={onLogout}
-              className="inline-flex items-center gap-1.5 rounded-full bg-rose-50 px-3.5 py-1.5 text-xs font-bold text-[#EF233C] hover:bg-rose-100 cursor-pointer"
+              className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-rose-50 px-3.5 py-1.5 text-xs font-bold text-[#EF233C] hover:bg-rose-100 cursor-pointer"
             >
               <LogOut className="h-3.5 w-3.5" />
               خروج
@@ -1486,14 +1707,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     setSection(item.id);
                     setMobileMenuOpen(false);
                   }}
-                  className={`flex w-full items-center gap-2.5 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+                  className={`el-btn-press flex w-full items-center justify-between gap-2.5 rounded-xl px-3.5 py-2.5 text-xs sm:text-sm font-bold transition-all cursor-pointer ${
                     active
-                      ? 'bg-[#00A8E8] text-white shadow-[0_6px_16px_-4px_rgba(0,168,232,0.4)]'
-                      : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
+                      ? 'bg-gradient-to-l from-[#00A8E8] to-[#0086BA] text-white shadow-[0_8px_18px_-4px_rgba(0,168,232,0.42)]'
+                      : 'text-slate-600 hover:bg-sky-50/70 hover:text-slate-900'
                   }`}
                 >
-                  <span className={active ? 'text-white' : 'text-sky-500'}>{item.icon}</span>
-                  <span className="truncate">{item.label}</span>
+                  <span className="flex items-center gap-2.5 truncate">
+                    <span className={active ? 'text-white' : 'text-[#00A8E8]'}>{item.icon}</span>
+                    <span className="truncate">{item.label}</span>
+                  </span>
+                  {active && <ArrowLeft className="h-4 w-4 shrink-0" />}
                 </button>
               );
             })}
@@ -1601,12 +1825,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               جاري تحميل لوحة التحكم...
             </div>
           ) : (
-            <>
+            <div key={section} className="animate-fade-slide-up space-y-6">
               {/* 1. DASHBOARD OVERVIEW */}
               {section === 'dashboard' && (
                 <div className="space-y-6">
                   {/* Greeting & Calm Action Pills */}
-                  <div className="flex flex-wrap items-center justify-between gap-4 rounded-3xl bg-white p-5 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] border border-slate-100/80">
+                  <div className="el-card-hover flex flex-wrap items-center justify-between gap-4 rounded-[26px] border border-slate-100/90 border-r-4 border-r-[#00A8E8] bg-white p-5 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
                     <div>
                       <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900">
                         أهلاً بك،{' '}
@@ -1631,7 +1855,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           type="button"
                           disabled={maintenanceToggling}
                           onClick={() => handleTogglePlatformLock(!Boolean(data.settings.maintenance_mode))}
-                          className={`inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold whitespace-nowrap cursor-pointer disabled:opacity-50 ${
+                          className={`el-btn-press inline-flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-bold whitespace-nowrap cursor-pointer disabled:opacity-50 ${
                             data.settings.maintenance_mode
                               ? 'bg-emerald-600 text-white hover:bg-emerald-700'
                               : 'bg-rose-600 text-white hover:bg-rose-700'
@@ -1653,7 +1877,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <button
                         type="button"
                         onClick={() => setSection('students')}
-                        className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-4 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap cursor-pointer"
+                        className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-4 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap cursor-pointer"
                       >
                         <BookOpen className="h-4 w-4 text-emerald-700" />
                         الطلاب والتسميع والغياب
@@ -1661,7 +1885,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <button
                         type="button"
                         onClick={() => setSection('ai_management')}
-                        className="inline-flex items-center gap-1.5 rounded-full bg-sky-50 px-4 py-2 text-xs font-bold text-[#0086BA] hover:bg-sky-100 whitespace-nowrap cursor-pointer"
+                        className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-sky-50 px-4 py-2 text-xs font-bold text-[#0086BA] hover:bg-sky-100 whitespace-nowrap cursor-pointer"
                       >
                         <Mic className="h-4 w-4" />
                         المساعد الصوتي الذكي
@@ -1669,7 +1893,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <button
                         type="button"
                         onClick={() => setSection('leaderboard')}
-                        className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-4 py-2 text-xs font-bold text-amber-800 hover:bg-amber-100 whitespace-nowrap cursor-pointer"
+                        className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-4 py-2 text-xs font-bold text-amber-800 hover:bg-amber-100 whitespace-nowrap cursor-pointer"
                       >
                         <Trophy className="h-4 w-4 text-amber-600" />
                         لوحة الشرف والترتيب
@@ -1677,7 +1901,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <button
                         type="button"
                         onClick={() => setSection('community')}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
+                        className="el-btn-press inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 whitespace-nowrap cursor-pointer"
                       >
                         <Users className="h-4 w-4 text-sky-500" />
                         جروب المنصة
@@ -1686,7 +1910,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <button
                           type="button"
                           onClick={() => setSection('rewards')}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-4 py-2 text-xs font-bold text-amber-800 hover:bg-amber-100 whitespace-nowrap cursor-pointer"
+                          className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-4 py-2 text-xs font-bold text-amber-800 hover:bg-amber-100 whitespace-nowrap cursor-pointer"
                         >
                           <Gift className="h-4 w-4 text-amber-600" />
                           إضافة جائزة
@@ -1695,7 +1919,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <button
                         type="button"
                         onClick={() => setSection('groups')}
-                        className="inline-flex items-center gap-1.5 rounded-full bg-[#00A8E8] px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-[#0094CD] whitespace-nowrap cursor-pointer"
+                        className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-gradient-to-l from-[#00A8E8] to-[#0086BA] px-4 py-2 text-xs font-bold text-white shadow-xs hover:brightness-105 whitespace-nowrap cursor-pointer"
                       >
                         <FolderKanban className="h-4 w-4" />
                         إنشاء حلقة
@@ -1704,7 +1928,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <button
                           type="button"
                           onClick={() => setSection('telegram_reports')}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-[#229ED9] px-4 py-2 text-xs font-bold text-white hover:bg-[#1C88BC] whitespace-nowrap cursor-pointer"
+                          className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-[#229ED9] px-4 py-2 text-xs font-bold text-white hover:bg-[#1C88BC] whitespace-nowrap cursor-pointer"
                         >
                           <Send className="h-4 w-4" />
                           الربط والتقارير (تليجرام)
@@ -1714,7 +1938,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <button
                           type="button"
                           onClick={() => setShowNotifModal(true)}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-violet-50 px-4 py-2 text-xs font-bold text-violet-700 hover:bg-violet-100 whitespace-nowrap cursor-pointer"
+                          className="el-btn-press inline-flex items-center gap-1.5 rounded-full bg-violet-50 px-4 py-2 text-xs font-bold text-violet-700 hover:bg-violet-100 whitespace-nowrap cursor-pointer"
                         >
                           <Megaphone className="h-4 w-4" />
                           إضافة إشعار جديد
@@ -1725,18 +1949,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                   {/* 4 Calm Pastel Stat Cards */}
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                    <div className="flex items-center justify-between rounded-3xl border border-slate-100 bg-white p-5 shadow-[0_8px_28px_-10px_rgba(15,23,42,0.05)]">
+                    <div className="el-card-hover el-stagger-1 flex items-center justify-between rounded-[24px] border border-slate-100 border-r-4 border-r-[#00A8E8] bg-white p-5 shadow-[0_8px_28px_-10px_rgba(15,23,42,0.05)]">
                       <div>
                         <div className="text-xs font-semibold text-slate-500">إجمالي الحلقات</div>
                         <div className="mt-1 font-mono-num text-3xl font-extrabold text-slate-900">{data.groups.length}</div>
                         <div className="text-[11px] font-semibold text-sky-600 mt-0.5">حلقة نشطة</div>
                       </div>
-                      <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-[#E1F4FD] text-[#0096D6]">
+                      <div className="animate-float-slow flex h-12 w-12 items-center justify-center rounded-2xl bg-[#E1F4FD] text-[#0096D6]">
                         <BookOpen className="h-6 w-6" />
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between rounded-3xl border border-slate-100 bg-white p-5 shadow-[0_8px_28px_-10px_rgba(15,23,42,0.05)]">
+                    <div className="el-card-hover el-stagger-2 flex items-center justify-between rounded-[24px] border border-slate-100 border-r-4 border-r-emerald-500 bg-white p-5 shadow-[0_8px_28px_-10px_rgba(15,23,42,0.05)]">
                       <div>
                         <div className="text-xs font-semibold text-slate-500">عدد المعلمين</div>
                         <div className="mt-1 font-mono-num text-3xl font-extrabold text-slate-900">{data.stats.totalTeachers}</div>
@@ -1744,12 +1968,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           {data.stats.pendingTeachers} بانتظار الاعتماد
                         </div>
                       </div>
-                      <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600">
+                      <div className="animate-float-slow flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600">
                         <GraduationCap className="h-6 w-6" />
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between rounded-3xl border border-slate-100 bg-white p-5 shadow-[0_8px_28px_-10px_rgba(15,23,42,0.05)]">
+                    <div className="el-card-hover el-stagger-3 flex items-center justify-between rounded-[24px] border border-slate-100 border-r-4 border-r-amber-500 bg-white p-5 shadow-[0_8px_28px_-10px_rgba(15,23,42,0.05)]">
                       <div>
                         <div className="text-xs font-semibold text-slate-500">إجمالي الطلاب</div>
                         <div className="mt-1 font-mono-num text-3xl font-extrabold text-slate-900">{data.stats.totalStudents}</div>
@@ -1757,22 +1981,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           {data.stats.activeStudents} نشط · {data.stats.suspendedStudents} موقوف
                         </div>
                       </div>
-                      <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 text-amber-500">
+                      <div className="animate-float-slow flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 text-amber-500">
                         <Target className="h-6 w-6" />
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between rounded-3xl border border-slate-100 bg-white p-5 shadow-[0_8px_28px_-10px_rgba(15,23,42,0.05)]">
+                    <div className="el-card-hover el-stagger-4 flex items-center justify-between rounded-[24px] border border-slate-100 border-r-4 border-r-[#A63A79] bg-white p-5 shadow-[0_8px_28px_-10px_rgba(15,23,42,0.05)]">
                       <div>
                         <div className="text-xs font-semibold text-slate-500">فئة المستخدم</div>
                         <div className="mt-1 text-lg font-extrabold text-slate-900">
                           {isTeam ? 'فريق التطوير' : isSheikh ? 'مشرف عام' : 'معلم حلقة'}
                         </div>
-                        <div className="text-[11px] font-semibold text-violet-600 mt-0.5">
+                        <div className="text-[11px] font-semibold text-[#A63A79] mt-0.5">
                           {isTeacher ? 'إدارة الحلقات والتسميع' : 'صلاحيات كاملة'}
                         </div>
                       </div>
-                      <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-violet-50 text-violet-600">
+                      <div className="animate-float-slow flex h-12 w-12 items-center justify-center rounded-2xl bg-[#FDF2F8] text-[#A63A79]">
                         <Zap className="h-6 w-6" />
                       </div>
                     </div>
@@ -1781,7 +2005,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {/* Two-Column Teachers & Active Groups Panels */}
                   <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
                     {/* Right Panel: قائمة المعلمين */}
-                    <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
+                    <div className="el-card-hover rounded-[26px] border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
                       <div className="flex items-center justify-between mb-4">
                         <div className="flex items-center gap-2.5">
                           <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600">
@@ -1803,7 +2027,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           {data.teachers.slice(0, 6).map((t) => (
                             <div
                               key={t.id}
-                              className="flex items-center justify-between rounded-2xl bg-[#F8FAFC] px-4 py-3.5"
+                              className="el-card-hover flex items-center justify-between rounded-2xl border border-slate-100/70 bg-[#F8FAFC] px-4 py-3.5"
                             >
                               <div className="flex items-center gap-3">
                                 <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-slate-100 bg-white font-bold text-slate-700 shadow-2xs">
@@ -1830,7 +2054,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
 
                     {/* Left Panel: الحلقات النشطة */}
-                    <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
+                    <div className="el-card-hover rounded-[26px] border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
                       <div className="flex items-center justify-between mb-4">
                         <div className="flex items-center gap-2.5">
                           <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#E1F4FD] text-[#0096D6]">
@@ -1852,7 +2076,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           {data.groups.slice(0, 6).map((g) => (
                             <div
                               key={g.id}
-                              className="flex items-center justify-between rounded-2xl bg-[#F8FAFC] px-4 py-3.5"
+                              className="el-card-hover flex items-center justify-between rounded-2xl border border-slate-100/70 bg-[#F8FAFC] px-4 py-3.5"
                             >
                               <div className="flex items-center gap-3">
                                 <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-violet-50 text-violet-600">
@@ -2690,13 +2914,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               )}
 
-              {/* 7. AI MANAGEMENT & 8. AI PERMISSIONS */}
-              {(section === 'ai_management' || section === 'ai_permissions') && (
+              {/* 7. AI MANAGEMENT */}
+              {section === 'ai_management' && (
                 <div className="space-y-6">
                   {!isTeacher && (
                     <div className="rounded-xl border border-slate-200 bg-white p-6 space-y-4">
                       <h2 className="text-base font-bold text-slate-900">
-                        {section === 'ai_permissions' ? 'صلاحيات المساعد الذكي' : 'إدارة وقواعد المساعد الذكي'}
+                        إدارة وقواعد المساعد الذكي
                       </h2>
                       <div className="space-y-3 text-sm">
                         <label className="flex items-center gap-2.5">
@@ -2768,8 +2992,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               )}
 
-              {/* 8B. STUDENT AI CHATS MONITOR (TEAM ONLY) */}
-              {isTeam && (section === 'ai_student_chats' || section === 'ai_management' || section === 'ai_permissions') && (
+              {/* 8B. STUDENT AI CHATS MONITOR (TEAM ONLY — TEXT ONLY, STUDENT IMAGES HIDDEN) */}
+              {isTeam && (section === 'ai_student_chats' || section === 'ai_management') && (
                 <div className="rounded-xl border border-slate-200 bg-white p-5 sm:p-6 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
                     <div>
@@ -2782,7 +3006,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </span>
                       </div>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        متابعة مباشرة لجميع الأسئلة النصية والصوتية والصور التي يرسلها الطلاب للمساعد الذكي مع ردوده الكاملة.
+                        متابعة مباشرة للأسئلة النصية والصوتية التي يرسلها الطلاب للمساعد الذكي مع ردوده الكاملة (الخصوصية محفوظة: صور الطلاب لا تظهر لفريق العمل).
                       </p>
                     </div>
                     <button
@@ -2848,11 +3072,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     <span className="font-mono-num truncate" dir="ltr">
                                       {t.student_code || `#${t.student_id}`}
                                     </span>
-                                    {t.image_count > 0 && (
-                                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-bold text-amber-800">
-                                        <ImageIcon className="h-3 w-3" /> {t.image_count}
-                                      </span>
-                                    )}
                                   </div>
                                   <div className="mt-1 text-[10px] text-slate-400">
                                     آخر نشاط: {formatArabicDateTime(t.last_message_at)}
@@ -2904,20 +3123,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   )}
                                   <span className="font-normal">{formatArabicDateTime(msg.created_at)}</span>
                                 </div>
-                                {msg.image_data_url && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setZoomedAiImage(msg.image_data_url)}
-                                    className="mb-2 block overflow-hidden rounded-xl border border-white/30 bg-black/10 cursor-zoom-in"
-                                    title="اضغط لتكبير الصورة"
-                                  >
-                                    <img
-                                      src={msg.image_data_url}
-                                      alt="صورة أرسلها الطالب"
-                                      className="max-h-48 max-w-full object-contain"
-                                    />
-                                  </button>
-                                )}
                                 <div className="whitespace-pre-wrap">{msg.message_text}</div>
                               </div>
                             </div>
@@ -3058,200 +3263,663 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               )}
 
-              {/* DEDICATED REWARDS & GIFTS MANAGEMENT */}
-              {section === 'rewards' && !isTeacher && (
-                <div className="space-y-6">
-                  <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-                    <form
-                      onSubmit={handleCreateReward}
-                      className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] space-y-3.5"
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
-                          <Gift className="h-5 w-5" />
+              {/* DEDICATED REWARDS, CHANCES, DURATION & WEIGHTED RAFFLE */}
+              {section === 'rewards' && !isTeacher && (() => {
+                const endAtStr = data.settings.rewards_challenge_end_at;
+                const endMs = endAtStr ? Date.parse(endAtStr) : NaN;
+                const isChallengeExpired = Number.isFinite(endMs) && Date.now() > endMs;
+                const allWinners = data.rewardWinners || [];
+
+                return (
+                  <div className="space-y-6">
+                    {/* Challenge Duration Control (Editable by Sheikh and Team) */}
+                    <div className="el-card-hover rounded-[26px] border border-orange-200/80 bg-gradient-to-l from-orange-50/70 via-white to-amber-50/50 p-5 sm:p-6 shadow-[0_8px_28px_-12px_rgba(234,88,12,0.18)] space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-3">
+                          <div className="animate-float-slow flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-l from-[#FB923C] to-[#DC2626] text-white shadow-xs">
+                            <Hourglass className="h-5 w-5" />
+                          </div>
+                          <div>
+                            <h2 className="text-base font-extrabold text-slate-900">
+                              مدة تحدي الجوائز والسحب العشوائي (العد التنازلي)
+                            </h2>
+                            <p className="text-xs text-slate-500">
+                              {endAtStr
+                                ? `ينتهي التحدي الحالي في: ${formatArabicDateTime(endAtStr)} ${
+                                    isChallengeExpired ? '— (منتهي)' : '— (نشط الآن)'
+                                  }`
+                                : 'لم تُحدد مدة بعد — يمكن للشيخ وفريق العمل تحديد مدة بقاء الجوائز'}
+                            </p>
+                          </div>
                         </div>
-                        <h2 className="text-base font-extrabold text-slate-900">إضافة جائزة أو مكافأة جديدة</h2>
+
+                        <button
+                          type="button"
+                          disabled={drawingRewardId === 'all'}
+                          onClick={() => void handleRunRandomDraw(undefined, false)}
+                          className="el-btn-press inline-flex items-center gap-1.5 rounded-2xl bg-gradient-to-l from-emerald-600 to-teal-600 px-4 py-2 text-xs font-extrabold text-white shadow-xs hover:brightness-105 disabled:opacity-50 cursor-pointer"
+                        >
+                          <Dices className="h-4 w-4" />
+                          {drawingRewardId === 'all' ? 'جاري السحب...' : 'إجراء السحب العشوائي الآن (لكل الهدايا)'}
+                        </button>
                       </div>
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 mb-1">اسم الجائزة</label>
-                        <input
-                          type="text"
-                          required
-                          placeholder="مثال: مصحف فاخر، شهادة تقدير، هدية رمزية"
-                          value={rewardForm.title}
-                          onChange={(e) => setRewardForm({ ...rewardForm, title: e.target.value })}
-                          className="w-full rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-3.5 py-2.5 text-sm focus:border-[#00A8E8] focus:bg-white focus:outline-none"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 mb-1">وصف مختصر (اختياري)</label>
-                        <input
-                          type="text"
-                          placeholder="تفاصيل الجائزة للطلاب"
-                          value={rewardForm.description}
-                          onChange={(e) => setRewardForm({ ...rewardForm, description: e.target.value })}
-                          className="w-full rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-3.5 py-2.5 text-sm focus:border-[#00A8E8] focus:bg-white focus:outline-none"
-                        />
-                      </div>
-                      <div className="grid grid-cols-2 gap-3">
-                        <div>
-                          <label className="block text-xs font-bold text-slate-700 mb-1">التكلفة بالنقاط</label>
-                          <input
-                            type="number"
-                            required
-                            min={1}
-                            placeholder="100"
-                            value={rewardForm.pointsCost}
-                            onChange={(e) => setRewardForm({ ...rewardForm, pointsCost: e.target.value })}
-                            className="w-full rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-3.5 py-2.5 text-sm focus:border-[#00A8E8] focus:bg-white focus:outline-none"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-bold text-slate-700 mb-1">الكمية المتاحة</label>
-                          <input
-                            type="number"
-                            required
-                            min={1}
-                            placeholder="10"
-                            value={rewardForm.stock}
-                            onChange={(e) => setRewardForm({ ...rewardForm, stock: e.target.value })}
-                            className="w-full rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-3.5 py-2.5 text-sm focus:border-[#00A8E8] focus:bg-white focus:outline-none"
-                          />
-                        </div>
-                      </div>
-                      <div>
-                        <label className="block text-xs font-bold text-slate-700 mb-1">صورة الهدية (اختياري)</label>
-                        <div className="flex flex-wrap items-center gap-3">
-                          <label className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-[#F8FAFC] px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer">
-                            <ImageIcon className="h-4 w-4 text-[#0096D6]" />
-                            إرفاق صورة
-                            <input
-                              type="file"
-                              accept="image/png,image/jpeg,image/webp,image/gif"
-                              onChange={handleRewardImageChange}
-                              className="hidden"
-                            />
-                          </label>
-                          {rewardForm.imageUrl && (
+
+                      {(isSheikh || isTeam) && (
+                        <div className="rounded-2xl border border-orange-100 bg-white/90 p-4 space-y-3">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-extrabold text-slate-700">تحديد سريع لمدة التحدي:</span>
+                            {[3, 7, 15, 30].map((days) => (
+                              <button
+                                key={days}
+                                type="button"
+                                disabled={savingDuration}
+                                onClick={() => void handleSaveChallengeDuration({ durationDays: days })}
+                                className="el-btn-press rounded-xl border border-orange-200 bg-orange-50 px-3 py-1.5 text-xs font-extrabold text-orange-900 hover:bg-orange-100 disabled:opacity-50 cursor-pointer"
+                              >
+                                {days} أيام
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              disabled={savingDuration}
+                              onClick={() => void handleSaveChallengeDuration({ endNow: true })}
+                              className="el-btn-press rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-extrabold text-white hover:bg-rose-700 disabled:opacity-50 cursor-pointer"
+                            >
+                              إنهاء التحدي الآن وإعلان الفائزين
+                            </button>
+                          </div>
+
+                          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                             <div className="flex items-center gap-2">
-                              <img
-                                src={rewardForm.imageUrl}
-                                alt="معاينة الجائزة"
-                                className="h-12 w-12 rounded-xl object-cover border border-slate-200"
+                              <input
+                                type="number"
+                                min={1}
+                                max={365}
+                                value={challengeDaysInput}
+                                onChange={(e) => setChallengeDaysInput(e.target.value)}
+                                className="w-24 rounded-xl border border-slate-200 bg-[#F8FAFC] px-3 py-2 text-xs font-mono-num"
+                                placeholder="أيام"
                               />
                               <button
                                 type="button"
-                                onClick={() => setRewardForm({ ...rewardForm, imageUrl: '' })}
-                                className="text-xs font-bold text-rose-600 hover:underline cursor-pointer"
+                                disabled={savingDuration}
+                                onClick={() =>
+                                  void handleSaveChallengeDuration({
+                                    durationDays: Math.max(1, Number(challengeDaysInput) || 15),
+                                  })
+                                }
+                                className="el-btn-press rounded-xl bg-[#00A8E8] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#0086BA] disabled:opacity-50 cursor-pointer"
                               >
-                                إزالة الصورة
+                                حفظ بالأيام
                               </button>
+                            </div>
+
+                            <div className="flex items-center gap-2">
+                              <input
+                                type="datetime-local"
+                                dir="ltr"
+                                value={challengeDatetimeInput}
+                                onChange={(e) => setChallengeDatetimeInput(e.target.value)}
+                                className="flex-1 rounded-xl border border-slate-200 bg-[#F8FAFC] px-3 py-2 text-xs font-mono-num"
+                              />
+                              <button
+                                type="button"
+                                disabled={savingDuration || !challengeDatetimeInput}
+                                onClick={() => void handleSaveChallengeDuration({ useDatetime: true })}
+                                className="el-btn-press rounded-xl bg-slate-800 px-3.5 py-2 text-xs font-bold text-white hover:bg-slate-900 disabled:opacity-50 cursor-pointer"
+                              >
+                                تحديد تاريخ
+                              </button>
+                            </div>
+                          </div>
+
+                          <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-600 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={resetWinnersOnDuration}
+                              onChange={(e) => setResetWinnersOnDuration(e.target.checked)}
+                            />
+                            بدء جولة تحدي جديدة وتصفير قائمة الفائزين السابقين عند حفظ المدة الجديدة
+                          </label>
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Create Reward Form + Raffle Entries / Requests */}
+                    <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+                      <form
+                        onSubmit={handleCreateReward}
+                        className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] space-y-3.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5">
+                            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-amber-50 text-amber-600">
+                              <Gift className="h-5 w-5" />
+                            </div>
+                            <h2 className="text-base font-extrabold text-slate-900">إضافة هدية / جائزة جديدة</h2>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRewardForm((prev) => ({
+                                ...prev,
+                                stock: '1',
+                                maxChancesPerStudent: '1',
+                                totalChancesLimit: '1',
+                              }))
+                            }
+                            className="el-btn-press rounded-full bg-amber-50 border border-amber-200 px-3 py-1 text-[11px] font-extrabold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                          >
+                            ضبط: فرصة واحدة 100%
+                          </button>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">اسم الهدية</label>
+                          <input
+                            type="text"
+                            required
+                            placeholder="مثال: ساعة سمارت، مصحف فاخر، إيربودز"
+                            value={rewardForm.title}
+                            onChange={(e) => setRewardForm({ ...rewardForm, title: e.target.value })}
+                            className="w-full rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-3.5 py-2.5 text-sm focus:border-[#00A8E8] focus:bg-white focus:outline-none"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">وصف مختصر (اختياري)</label>
+                          <input
+                            type="text"
+                            placeholder="تفاصيل الجائزة للطلاب"
+                            value={rewardForm.description}
+                            onChange={(e) => setRewardForm({ ...rewardForm, description: e.target.value })}
+                            className="w-full rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-3.5 py-2.5 text-sm focus:border-[#00A8E8] focus:bg-white focus:outline-none"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 mb-1">سعر الفرصة (بالنقاط)</label>
+                            <input
+                              type="number"
+                              required
+                              min={1}
+                              value={rewardForm.pointsCost}
+                              onChange={(e) => setRewardForm({ ...rewardForm, pointsCost: e.target.value })}
+                              className="w-full rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-3.5 py-2.5 text-sm font-mono-num focus:border-[#00A8E8] focus:bg-white focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 mb-1">عدد الجوائز (الكمية)</label>
+                            <input
+                              type="number"
+                              required
+                              min={1}
+                              value={rewardForm.stock}
+                              onChange={(e) => setRewardForm({ ...rewardForm, stock: e.target.value })}
+                              className="w-full rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-3.5 py-2.5 text-sm font-mono-num focus:border-[#00A8E8] focus:bg-white focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 mb-1">أقصى فرص لكل طالب</label>
+                            <input
+                              type="number"
+                              required
+                              min={1}
+                              max={100}
+                              value={rewardForm.maxChancesPerStudent}
+                              onChange={(e) =>
+                                setRewardForm({ ...rewardForm, maxChancesPerStudent: e.target.value })
+                              }
+                              className="w-full rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-3.5 py-2.5 text-sm font-mono-num focus:border-[#00A8E8] focus:bg-white focus:outline-none"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-bold text-slate-700 mb-1">
+                              إجمالي الفرص للهدية (اختياري)
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={1000}
+                              placeholder="1 = فائز مضمون 100%"
+                              value={rewardForm.totalChancesLimit}
+                              onChange={(e) =>
+                                setRewardForm({ ...rewardForm, totalChancesLimit: e.target.value })
+                              }
+                              className="w-full rounded-xl border border-slate-200/80 bg-[#F8FAFC] px-3.5 py-2.5 text-sm font-mono-num focus:border-[#00A8E8] focus:bg-white focus:outline-none"
+                            />
+                          </div>
+                        </div>
+
+                        <p className="text-[11px] text-slate-500 leading-relaxed">
+                          عند تحديد إجمالي الفرص بـ <strong>1</strong> يحصل الطالب المشتري على الجائزة بنسبة{' '}
+                          <strong>100%</strong>. وعند تحديد عدد أكبر (مثلاً 4 فرص) يزيد الطالب فرصته في الراندوم كلما
+                          اشترى فرصاً أكثر.
+                        </p>
+
+                        <div>
+                          <label className="block text-xs font-bold text-slate-700 mb-1">
+                            صور الهدية (يمكن إضافة أكثر من صورة حتى 6 صور)
+                          </label>
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            <label className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-[#F8FAFC] px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer">
+                              <ImageIcon className="h-4 w-4 text-[#0096D6]" />
+                              إرفاق صورة أو أكثر ({rewardForm.images.length}/6)
+                              <input
+                                type="file"
+                                multiple
+                                accept="image/png,image/jpeg,image/webp,image/gif"
+                                onChange={(e) => void handleRewardImagesUpload(e, 'create')}
+                                className="hidden"
+                              />
+                            </label>
+                            {rewardForm.images.map((imgUrl, idx) => (
+                              <div key={idx} className="relative h-14 w-14 rounded-xl border border-slate-200 bg-white overflow-hidden">
+                                <img src={imgUrl} alt="" className="h-full w-full object-cover" />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRewardForm((prev) => ({
+                                      ...prev,
+                                      images: prev.images.filter((_, i) => i !== idx),
+                                    }))
+                                  }
+                                  className="absolute top-0.5 left-0.5 flex h-5 w-5 items-center justify-center rounded-full bg-rose-600 text-white shadow-xs cursor-pointer"
+                                  title="حذف الصورة"
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+
+                        <button
+                          type="submit"
+                          className="el-btn-press w-full rounded-xl bg-gradient-to-l from-[#00A8E8] to-[#0086BA] px-5 py-2.5 text-xs sm:text-sm font-extrabold text-white shadow-xs hover:brightness-105 cursor-pointer"
+                        >
+                          حفظ الهدية وإضافتها للوحة الطلاب
+                        </button>
+                      </form>
+
+                      {/* Winners Board & Recent Participations */}
+                      <div className="space-y-6">
+                        <div className="rounded-3xl border border-amber-200 bg-gradient-to-b from-amber-50/60 to-white p-6 shadow-[0_8px_30px_-10px_rgba(245,158,11,0.16)] space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <Crown className="h-5 w-5 text-amber-600" />
+                              <h2 className="text-base font-extrabold text-slate-900">
+                                الفائزون بالجوائز بعد السحب العشوائي
+                              </h2>
+                            </div>
+                            <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-extrabold text-amber-900">
+                              {allWinners.length} فائز
+                            </span>
+                          </div>
+                          {allWinners.length === 0 ? (
+                            <div className="rounded-2xl bg-white/90 border border-amber-100 p-5 text-center text-xs text-slate-500">
+                              لم يتم إجراء السحب العشوائي بعد. يظهر الفائزون هنا وفي لوحة الطلاب فور انتهاء المدة أو عند الضغط على زر السحب العشوائي.
+                            </div>
+                          ) : (
+                            <div className="divide-y divide-amber-100/80 text-xs max-h-60 overflow-y-auto">
+                              {allWinners.map((w) => (
+                                <div key={w.id} className="py-2.5 flex items-center justify-between gap-2">
+                                  <div>
+                                    <div className="font-extrabold text-slate-900">
+                                      🏆 {w.student_name}{' '}
+                                      {w.student_code && (
+                                        <span className="font-mono-num text-[11px] text-slate-400">
+                                          ({w.student_code})
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="text-[11px] font-bold text-[#0086BA]">
+                                      {w.reward_title} · سحب: {w.drawn_by}
+                                    </div>
+                                  </div>
+                                  <span className="rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 font-mono-num font-bold text-emerald-800 shrink-0">
+                                    {w.chances_count} / {w.total_pool_chances} فرصة
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
+                          <h2 className="text-base font-extrabold text-slate-900 mb-1">
+                            سجل الفرص المشتراة من الطلاب
+                          </h2>
+                          <p className="text-[11px] text-slate-500 mb-3">
+                            كل فرصة يشتريها الطالب تُخصم من نقاط الجوائز فقط وتُضاف باسمه في صندوق السحب العشوائي.
+                          </p>
+                          {data.rewardRequests.length === 0 ? (
+                            <div className="rounded-2xl bg-[#F8FAFC] p-5 text-center text-xs text-slate-500">
+                              لا توجد فرص مشتراة من الطلاب حتى الآن.
+                            </div>
+                          ) : (
+                            <div className="divide-y divide-slate-100 text-xs max-h-60 overflow-y-auto">
+                              {data.rewardRequests.slice(0, 20).map((rr) => (
+                                <div key={rr.id} className="py-2.5 flex items-center justify-between gap-2">
+                                  <div>
+                                    <strong className="text-slate-900">{rr.student_name}</strong> · {rr.reward_title} (
+                                    <span className="font-mono-num">{rr.points_cost}</span> نقطة)
+                                  </div>
+                                  {rr.status === 'pending' ? (
+                                    <div className="flex gap-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRewardDecision(rr.id, 'approved')}
+                                        className="rounded-lg bg-emerald-600 px-2.5 py-1 font-bold text-white hover:bg-emerald-700 cursor-pointer"
+                                      >
+                                        اعتماد
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => handleRewardDecision(rr.id, 'rejected')}
+                                        className="rounded-lg border border-slate-200 px-2.5 py-1 font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
+                                      >
+                                        رفض
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 font-bold text-emerald-700">
+                                      {rr.status === 'approved' ? 'داخل السحب ✓' : 'مرفوض'}
+                                    </span>
+                                  )}
+                                </div>
+                              ))}
                             </div>
                           )}
                         </div>
                       </div>
-                      <button
-                        type="submit"
-                        className="rounded-xl bg-[#00A8E8] px-5 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-[#0094CD] cursor-pointer"
-                      >
-                        حفظ الجائزة وإضافتها للطلاب
-                      </button>
-                    </form>
+                    </div>
 
-                    <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
-                      <h2 className="text-base font-extrabold text-slate-900 mb-1">طلبات استبدال الجوائز</h2>
-                      <p className="text-[11px] text-slate-500 mb-3">
-                        اعتماد أي جائزة يخصم تكلفتها من نقاط الجوائز لدى الطالب فقط دون التأثير على نقاط الليدر بورد.
-                      </p>
-                      {data.rewardRequests.length === 0 ? (
+                    {/* Catalog of existing rewards with Weighted Raffle Probabilities & Inline Edit */}
+                    <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] space-y-4">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h2 className="text-base font-extrabold text-slate-900">
+                            الجوائز المتاحة حالياً ونسب السحب العشوائي
+                          </h2>
+                          <p className="text-xs text-slate-500">
+                            تظهر هنا جميع الفرص المشتراة لكل هدية مع نسبة فوز كل طالب حسب عدد فرصه.
+                          </p>
+                        </div>
+                        <span className="rounded-full bg-amber-50 px-3 py-1 text-xs font-bold text-amber-800">
+                          {data.rewards.length} جائزة
+                        </span>
+                      </div>
+
+                      {data.rewards.length === 0 ? (
                         <div className="rounded-2xl bg-[#F8FAFC] p-6 text-center text-sm text-slate-500">
-                          لا توجد طلبات استبدال من الطلاب حالياً.
+                          لم يتم إضافة جوائز بعد. أضف أول جائزة من النموذج أعلاه لتظهر للطلاب فوراً.
                         </div>
                       ) : (
-                        <div className="divide-y divide-slate-100 text-xs">
-                          {data.rewardRequests.map((rr) => (
-                            <div key={rr.id} className="py-3 flex items-center justify-between gap-2">
-                              <div>
-                                <strong className="text-slate-900">{rr.student_name}</strong> · {rr.reward_title} (
-                                <span className="font-mono-num">{rr.points_cost}</span> نقطة)
+                        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                          {data.rewards.map((rw) => {
+                            const imgs = rw.images && rw.images.length > 0 ? rw.images : rw.image_url ? [rw.image_url] : [];
+                            const isEditing = editingRewardId === rw.id;
+                            const hasWinners = (rw.winners?.length || 0) > 0;
+                            const hasClaims = (rw.total_claims_count || 0) > 0;
+
+                            return (
+                              <div
+                                key={rw.id}
+                                className="rounded-2xl bg-[#F8FAFC] p-4 flex flex-col justify-between border border-slate-200/80 gap-3"
+                              >
+                                {isEditing ? (
+                                  <form onSubmit={handleSaveEditReward} className="space-y-2.5 bg-white rounded-xl p-3 border border-sky-200">
+                                    <div className="flex items-center justify-between">
+                                      <span className="text-xs font-extrabold text-[#0086BA]">تعديل الهدية والصور</span>
+                                      <button
+                                        type="button"
+                                        onClick={() => setEditingRewardId(null)}
+                                        className="text-xs font-bold text-slate-500 hover:text-slate-700 cursor-pointer"
+                                      >
+                                        إلغاء
+                                      </button>
+                                    </div>
+                                    <input
+                                      type="text"
+                                      required
+                                      value={editRewardForm.title}
+                                      onChange={(e) => setEditRewardForm({ ...editRewardForm, title: e.target.value })}
+                                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-bold"
+                                      placeholder="اسم الهدية"
+                                    />
+                                    <input
+                                      type="text"
+                                      value={editRewardForm.description}
+                                      onChange={(e) =>
+                                        setEditRewardForm({ ...editRewardForm, description: e.target.value })
+                                      }
+                                      className="w-full rounded-lg border border-slate-200 px-3 py-1.5 text-xs"
+                                      placeholder="وصف الهدية"
+                                    />
+                                    <div className="grid grid-cols-2 gap-2 text-xs">
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        value={editRewardForm.pointsCost}
+                                        onChange={(e) =>
+                                          setEditRewardForm({ ...editRewardForm, pointsCost: e.target.value })
+                                        }
+                                        className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono-num"
+                                        placeholder="التكلفة"
+                                      />
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        value={editRewardForm.stock}
+                                        onChange={(e) =>
+                                          setEditRewardForm({ ...editRewardForm, stock: e.target.value })
+                                        }
+                                        className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono-num"
+                                        placeholder="الكمية"
+                                      />
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        max={100}
+                                        value={editRewardForm.maxChancesPerStudent}
+                                        onChange={(e) =>
+                                          setEditRewardForm({
+                                            ...editRewardForm,
+                                            maxChancesPerStudent: e.target.value,
+                                          })
+                                        }
+                                        className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono-num"
+                                        placeholder="أقصى فرص/طالب"
+                                      />
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        max={1000}
+                                        value={editRewardForm.totalChancesLimit}
+                                        onChange={(e) =>
+                                          setEditRewardForm({
+                                            ...editRewardForm,
+                                            totalChancesLimit: e.target.value,
+                                          })
+                                        }
+                                        className="rounded-lg border border-slate-200 px-2.5 py-1.5 font-mono-num"
+                                        placeholder="إجمالي الفرص (1=100%)"
+                                      />
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <label className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-bold text-slate-700 cursor-pointer">
+                                        <ImageIcon className="h-3.5 w-3.5 text-[#0096D6]" />
+                                        إضافة صور ({editRewardForm.images.length}/6)
+                                        <input
+                                          type="file"
+                                          multiple
+                                          accept="image/png,image/jpeg,image/webp,image/gif"
+                                          onChange={(e) => void handleRewardImagesUpload(e, 'edit')}
+                                          className="hidden"
+                                        />
+                                      </label>
+                                      {editRewardForm.images.map((imgUrl, idx) => (
+                                        <div key={idx} className="relative h-10 w-10 rounded-lg border overflow-hidden">
+                                          <img src={imgUrl} alt="" className="h-full w-full object-cover" />
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              setEditRewardForm((prev) => ({
+                                                ...prev,
+                                                images: prev.images.filter((_, i) => i !== idx),
+                                              }))
+                                            }
+                                            className="absolute top-0 left-0 bg-rose-600 text-white rounded-full h-4 w-4 flex items-center justify-center text-[10px] cursor-pointer"
+                                          >
+                                            ×
+                                          </button>
+                                        </div>
+                                      ))}
+                                    </div>
+                                    <button
+                                      type="submit"
+                                      className="w-full rounded-lg bg-[#00A8E8] py-1.5 text-xs font-bold text-white cursor-pointer"
+                                    >
+                                      حفظ التعديلات
+                                    </button>
+                                  </form>
+                                ) : (
+                                  <>
+                                    {imgs.length > 0 && (
+                                      <div className="flex items-center gap-2 overflow-x-auto pb-1">
+                                        {imgs.map((imgUrl, idx) => (
+                                          <img
+                                            key={idx}
+                                            src={imgUrl}
+                                            alt={rw.title}
+                                            referrerPolicy="no-referrer"
+                                            className="h-24 w-28 shrink-0 rounded-xl object-cover border border-slate-200 bg-white"
+                                          />
+                                        ))}
+                                      </div>
+                                    )}
+                                    <div className="flex items-start justify-between gap-2">
+                                      <div>
+                                        <div className="flex flex-wrap items-center gap-1.5">
+                                          <span className="font-extrabold text-slate-900 text-sm">{rw.title}</span>
+                                          {rw.total_chances_limit === 1 && (
+                                            <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-900">
+                                              فرصة واحدة 100%
+                                            </span>
+                                          )}
+                                        </div>
+                                        {rw.description && <p className="mt-1 text-xs text-slate-500">{rw.description}</p>}
+                                      </div>
+                                      <div className="flex items-center gap-1 shrink-0">
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setEditingRewardId(rw.id);
+                                            setEditRewardForm({
+                                              title: rw.title,
+                                              description: rw.description || '',
+                                              pointsCost: String(rw.points_cost),
+                                              stock: String(rw.stock),
+                                              maxChancesPerStudent: String(rw.max_chances_per_student ?? 3),
+                                              totalChancesLimit:
+                                                rw.total_chances_limit !== null && rw.total_chances_limit !== undefined
+                                                  ? String(rw.total_chances_limit)
+                                                  : '',
+                                              images: imgs,
+                                            });
+                                          }}
+                                          title="تعديل الهدية والفرص والصور"
+                                          className="rounded-lg p-1.5 text-slate-500 hover:bg-sky-50 hover:text-[#0086BA] cursor-pointer"
+                                        >
+                                          <Edit3 className="h-4 w-4" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => handleDeleteReward(rw.id)}
+                                          title="حذف الجائزة"
+                                          className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                                        >
+                                          <Trash2 className="h-4 w-4" />
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    <div className="flex flex-wrap items-center gap-2 text-[11px] font-bold">
+                                      <span className="rounded-full bg-amber-50 px-2.5 py-0.5 text-amber-800 font-mono-num">
+                                        {rw.points_cost} نقطة/فرصة
+                                      </span>
+                                      <span className="rounded-full bg-white border border-slate-200 px-2.5 py-0.5 text-slate-700 font-mono-num">
+                                        الكمية: {rw.stock}
+                                      </span>
+                                      <span className="rounded-full bg-white border border-slate-200 px-2.5 py-0.5 text-slate-700 font-mono-num">
+                                        أقصى فرص/طالب: {rw.max_chances_per_student ?? 3}
+                                      </span>
+                                      <span className="rounded-full bg-sky-50 px-2.5 py-0.5 text-[#0077A8] font-mono-num">
+                                        الحد الكلي: {rw.total_chances_limit ?? 'مفتوح'} · المشاركات: {rw.total_claims_count ?? 0}
+                                      </span>
+                                    </div>
+
+                                    {/* Claimers & Weighted Probabilities */}
+                                    <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
+                                      <div className="flex items-center justify-between gap-2 text-xs">
+                                        <span className="font-extrabold text-slate-800">
+                                          صندوق الراندوم ونسب الفوز المباشرة
+                                        </span>
+                                        {hasClaims && (
+                                          <button
+                                            type="button"
+                                            disabled={drawingRewardId === rw.id}
+                                            onClick={() => void handleRunRandomDraw(rw.id, hasWinners)}
+                                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                                          >
+                                            <Dices className="h-3.5 w-3.5" />
+                                            {drawingRewardId === rw.id
+                                              ? 'جاري السحب...'
+                                              : hasWinners
+                                              ? 'إعادة السحب العشوائي'
+                                              : 'سحب عشوائي الآن'}
+                                          </button>
+                                        )}
+                                      </div>
+                                      {(!rw.claimers || rw.claimers.length === 0) ? (
+                                        <p className="text-[11px] text-slate-400">
+                                          لم يشتري أي طالب فرصة على هذه الهدية بعد.
+                                        </p>
+                                      ) : (
+                                        <div className="flex flex-wrap gap-1.5">
+                                          {rw.claimers.map((cl) => (
+                                            <span
+                                              key={cl.studentId}
+                                              className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50/70 px-2.5 py-1 text-[11px] font-bold text-slate-800"
+                                            >
+                                              <span>{cl.studentName}</span>
+                                              <span className="font-mono-num text-[#0086BA]">
+                                                ({cl.chancesCount} {cl.chancesCount === 1 ? 'فرصة' : 'فرص'} ·{' '}
+                                                {cl.probabilityPct}%)
+                                              </span>
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )}
+                                      {rw.winners && rw.winners.length > 0 && (
+                                        <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-extrabold text-amber-950">
+                                          🏆 الفائز: {rw.winners.map((w) => w.studentName).join('، ')}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </>
+                                )}
                               </div>
-                              {rr.status === 'pending' ? (
-                                <div className="flex gap-1.5">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRewardDecision(rr.id, 'approved')}
-                                    className="rounded-lg bg-emerald-600 px-3 py-1.5 font-bold text-white hover:bg-emerald-700 cursor-pointer"
-                                  >
-                                    اعتماد
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRewardDecision(rr.id, 'rejected')}
-                                    className="rounded-lg border border-slate-200 px-3 py-1.5 font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
-                                  >
-                                    رفض
-                                  </button>
-                                </div>
-                              ) : (
-                                <span className="font-bold text-slate-600">
-                                  {rr.status === 'approved' ? 'معتمد' : 'مرفوض'}
-                                </span>
-                              )}
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>
                   </div>
-
-                  {/* Catalog of existing rewards */}
-                  <div className="rounded-3xl border border-slate-100 bg-white p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
-                    <div className="flex items-center justify-between mb-4">
-                      <h2 className="text-base font-extrabold text-slate-900">الجوائز المتاحة حالياً للطلاب</h2>
-                      <span className="rounded-full bg-amber-50 px-3 py-1 text-xs font-bold text-amber-800">
-                        {data.rewards.length} جائزة
-                      </span>
-                    </div>
-                    {data.rewards.length === 0 ? (
-                      <div className="rounded-2xl bg-[#F8FAFC] p-6 text-center text-sm text-slate-500">
-                        لم يتم إضافة جوائز بعد. أضف أول جائزة من النموذج أعلاه لتظهر للطلاب فوراً.
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                        {data.rewards.map((rw) => (
-                          <div key={rw.id} className="rounded-2xl bg-[#F8FAFC] p-4 flex flex-col justify-between border border-slate-100 gap-3">
-                            {rw.image_url && (
-                              <img
-                                src={rw.image_url}
-                                alt={rw.title}
-                                className="w-full h-36 rounded-xl object-cover border border-slate-200 bg-white"
-                              />
-                            )}
-                            <div className="flex items-start justify-between gap-2">
-                              <div>
-                                <div className="font-bold text-slate-900 text-sm">{rw.title}</div>
-                                {rw.description && <p className="mt-1 text-xs text-slate-500">{rw.description}</p>}
-                              </div>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteReward(rw.id)}
-                                title="حذف الجائزة"
-                                className="rounded-lg p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
-                            </div>
-                            <div className="flex items-center justify-between text-xs font-bold">
-                              <span className="text-amber-700 font-mono-num">{rw.points_cost} نقطة</span>
-                              <span className="text-slate-500 font-mono-num">المتاح: {rw.stock}</span>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* 10. ATTENDANCE MANAGEMENT (20-POINT DEDUCTION + REVERSAL + SCHEDULER) */}
               {section === 'attendance' && (
@@ -3953,7 +4621,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   />
                 </Suspense>
               )}
-            </>
+            </div>
           )}
         </main>
       </div>
@@ -4666,29 +5334,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 {deletingStudent ? 'جاري الحذف النهائي...' : 'تأكيد الحذف النهائي وإلغاء الحساب'}
               </button>
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Zoomed Student AI Attachment Modal */}
-      {zoomedAiImage && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
-          onClick={() => setZoomedAiImage(null)}
-        >
-          <div className="relative max-w-3xl max-h-[90vh]" onClick={(e) => e.stopPropagation()}>
-            <button
-              type="button"
-              onClick={() => setZoomedAiImage(null)}
-              className="absolute -top-3 -left-3 rounded-full bg-white p-1.5 text-slate-900 shadow-lg hover:bg-slate-100 cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
-            <img
-              src={zoomedAiImage}
-              alt="صورة محادثة الطالب"
-              className="max-h-[85vh] max-w-full rounded-2xl border border-white/20 bg-white object-contain shadow-2xl"
-            />
           </div>
         </div>
       )}

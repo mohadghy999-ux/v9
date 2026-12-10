@@ -40,6 +40,7 @@ import {
   TourAudioError,
   askQuranAssistant,
   generatePlatformTourScript,
+  invalidateAiSettingsCache,
   synthesizeArabicSpeech,
   synthesizeArabicSpeechDetailed,
   synthesizeTourSceneAudio,
@@ -224,9 +225,12 @@ function getClientIp(req: Request): string {
 }
 
 let maintenanceCache: { active: boolean; expiresAt: number } | null = null;
+let bootstrapCache: { payload: Record<string, unknown>; expiresAt: number } | null = null;
 
 function invalidatePlatformFlagsCache(): void {
   maintenanceCache = null;
+  bootstrapCache = null;
+  invalidateAiSettingsCache();
 }
 
 async function isPlatformMaintenanceActive(): Promise<boolean> {
@@ -586,6 +590,56 @@ function validateImageDataUrl(raw: unknown): string | null {
   return trimmed;
 }
 
+function parseRewardImages(row: { image_url?: string | null; images_json?: string | null }): string[] {
+  const result: string[] = [];
+  if (typeof row.images_json === 'string' && row.images_json.trim()) {
+    try {
+      const parsed = JSON.parse(row.images_json);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (typeof item === 'string' && item.trim() && !result.includes(item.trim())) {
+            result.push(item.trim());
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed JSON
+    }
+  }
+  if (typeof row.image_url === 'string' && row.image_url.trim() && !result.includes(row.image_url.trim())) {
+    result.unshift(row.image_url.trim());
+  }
+  return result.slice(0, 6);
+}
+
+function validateRewardImagesInput(
+  imagesInput: unknown,
+  fallbackSingleImageUrl?: unknown
+): { ok: true; images: string[] } | { ok: false; error: string } {
+  const rawList: unknown[] = Array.isArray(imagesInput)
+    ? imagesInput
+    : typeof fallbackSingleImageUrl === 'string' && fallbackSingleImageUrl.trim()
+      ? [fallbackSingleImageUrl]
+      : [];
+
+  if (rawList.length > 6) {
+    return { ok: false, error: 'الحد الأقصى للصور لكل هدية هو 6 صور.' };
+  }
+
+  const validImages: string[] = [];
+  for (const item of rawList) {
+    if (typeof item !== 'string' || !item.trim()) continue;
+    const valid = validateImageDataUrl(item);
+    if (!valid) {
+      return { ok: false, error: 'صيغة إحدى الصور غير مدعومة أو حجمها يتجاوز 2.5 ميجابايت.' };
+    }
+    if (!validImages.includes(valid)) {
+      validImages.push(valid);
+    }
+  }
+  return { ok: true, images: validImages };
+}
+
 function addOneDayToDateStr(dateStr: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
   if (!m) {
@@ -631,6 +685,11 @@ export function registerRoutes(app: Express): void {
   app.get(
     '/api/public/bootstrap',
     ah(async (_req, res) => {
+      if (bootstrapCache && bootstrapCache.expiresAt > Date.now()) {
+        res.json(bootstrapCache.payload);
+        return;
+      }
+
       const [sheikh, settings, teamAccess, groups] = await Promise.all([
         db.get("SELECT id FROM users WHERE role = 'sheikh' LIMIT 1"),
         db.get<Record<string, unknown>>(`
@@ -646,7 +705,7 @@ export function registerRoutes(app: Express): void {
         expiresAt: Date.now() + 5_000,
       };
 
-      res.json({
+      const payload = {
         sheikhExists: Boolean(sheikh),
         academyName: settings?.academy_name || 'منصة الشيخ عمارة السعدني رحمه الله',
         studentRegistrationOpen: Boolean(settings?.student_registration_open),
@@ -657,7 +716,13 @@ export function registerRoutes(app: Express): void {
         persistentDbConfigured: isPersistentStorageReady(),
         dbEngine: isPostgresMode() ? 'postgresql' : 'sqlite',
         groups,
-      });
+      };
+      bootstrapCache = {
+        payload,
+        expiresAt: Date.now() + 5_000,
+      };
+
+      res.json(payload);
     })
   );
 
@@ -836,6 +901,7 @@ export function registerRoutes(app: Express): void {
           details: 'تسجيل حساب الشيخ المالك للمنصة',
         });
 
+        invalidatePlatformFlagsCache();
         setSessionCookie(req, res, token, 30 * 24 * 60 * 60);
         res.status(201).json({ token, user });
       } catch (err) {
@@ -2079,6 +2145,173 @@ export function registerRoutes(app: Express): void {
     })
   );
 
+  async function runWeightedRewardDraw(options: {
+    rewardId?: number | null;
+    drawnByLabel: string;
+    forceRedraw?: boolean;
+  }): Promise<
+    Array<{
+      rewardId: number;
+      rewardTitle: string;
+      winners: Array<{
+        studentId: number;
+        studentName: string;
+        studentCode: string | null;
+        chancesCount: number;
+        totalPoolChances: number;
+      }>;
+    }>
+  > {
+    const rewards = options.rewardId
+      ? await db.all<{ id: number; title: string; stock: number }>(
+          'SELECT id, title, stock FROM rewards WHERE id = ? AND is_active = 1',
+          options.rewardId
+        )
+      : await db.all<{ id: number; title: string; stock: number }>(
+          'SELECT id, title, stock FROM rewards WHERE is_active = 1 ORDER BY id ASC'
+        );
+
+    const drawnResults: Array<{
+      rewardId: number;
+      rewardTitle: string;
+      winners: Array<{
+        studentId: number;
+        studentName: string;
+        studentCode: string | null;
+        chancesCount: number;
+        totalPoolChances: number;
+      }>;
+    }> = [];
+
+    for (const rw of rewards) {
+      const existingWinners = await db.all<{ id: number }>(
+        'SELECT id FROM reward_winners WHERE reward_id = ?',
+        rw.id
+      );
+      if (existingWinners.length > 0 && !options.forceRedraw) {
+        continue;
+      }
+
+      const entries = await db.all<{
+        student_id: number;
+        student_name: string;
+        student_code: string | null;
+      }>(
+        `SELECT rr.student_id, u.full_name as student_name, u.student_code
+         FROM reward_requests rr
+         JOIN users u ON u.id = rr.student_id
+         WHERE rr.reward_id = ? AND rr.status IN ('pending', 'approved')
+         ORDER BY rr.created_at ASC, rr.id ASC`,
+        rw.id
+      );
+
+      if (entries.length === 0) {
+        continue;
+      }
+
+      const countsByStudent = new Map<
+        number,
+        { studentName: string; studentCode: string | null; count: number }
+      >();
+      for (const e of entries) {
+        const prev = countsByStudent.get(e.student_id);
+        if (prev) {
+          prev.count += 1;
+        } else {
+          countsByStudent.set(e.student_id, {
+            studentName: e.student_name,
+            studentCode: e.student_code,
+            count: 1,
+          });
+        }
+      }
+
+      const totalPool = entries.length;
+      const winnersCount = Math.min(Math.max(1, Number(rw.stock) || 1), countsByStudent.size);
+      let remainingPool = entries.map((e) => e.student_id);
+      const chosenWinners: Array<{
+        studentId: number;
+        studentName: string;
+        studentCode: string | null;
+        chancesCount: number;
+        totalPoolChances: number;
+      }> = [];
+
+      for (let i = 0; i < winnersCount && remainingPool.length > 0; i++) {
+        const pickIdx = crypto.randomInt(0, remainingPool.length);
+        const winnerId = remainingPool[pickIdx];
+        const meta = countsByStudent.get(winnerId);
+        if (meta) {
+          chosenWinners.push({
+            studentId: winnerId,
+            studentName: meta.studentName,
+            studentCode: meta.studentCode,
+            chancesCount: meta.count,
+            totalPoolChances: totalPool,
+          });
+        }
+        remainingPool = remainingPool.filter((id) => id !== winnerId);
+      }
+
+      const now = new Date().toISOString();
+      await db.transaction(async (tx) => {
+        if (options.forceRedraw) {
+          await tx.run('DELETE FROM reward_winners WHERE reward_id = ?', rw.id);
+        }
+        for (const w of chosenWinners) {
+          await tx.run(
+            `INSERT INTO reward_winners (
+              reward_id, student_id, student_name, student_code, reward_title,
+              chances_count, total_pool_chances, drawn_by, drawn_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (reward_id, student_id) DO UPDATE SET
+              chances_count = EXCLUDED.chances_count,
+              total_pool_chances = EXCLUDED.total_pool_chances,
+              drawn_by = EXCLUDED.drawn_by,
+              drawn_at = EXCLUDED.drawn_at`,
+            rw.id,
+            w.studentId,
+            w.studentName,
+            w.studentCode,
+            rw.title,
+            w.chancesCount,
+            w.totalPoolChances,
+            options.drawnByLabel,
+            now
+          );
+        }
+      });
+
+      for (const w of chosenWinners) {
+        await createNotification({
+          userId: w.studentId,
+          targetRole: 'student',
+          title: `🎉 مبارك! فزت بهدية: ${rw.title}`,
+          body: `أسفر السحب العشوائي بعد انتهاء المدة عن فوزك بهدية "${rw.title}" (${w.chancesCount} فرصة من أصل ${w.totalPoolChances}).`,
+          type: 'success',
+        }).catch(() => undefined);
+      }
+
+      drawnResults.push({
+        rewardId: rw.id,
+        rewardTitle: rw.title,
+        winners: chosenWinners,
+      });
+    }
+
+    return drawnResults;
+  }
+
+  async function ensureExpiredRewardsDrawn(challengeEndAt: string | null | undefined): Promise<void> {
+    if (!challengeEndAt) return;
+    const endMs = Date.parse(challengeEndAt);
+    if (!Number.isFinite(endMs) || Date.now() < endMs) return;
+    await runWeightedRewardDraw({
+      drawnByLabel: 'السحب العشوائي التلقائي عند انتهاء المدة',
+      forceRedraw: false,
+    }).catch(() => undefined);
+  }
+
   // ---------------------------------------------------------------------------
   // STUDENT DASHBOARD & ACTIONS
   // ---------------------------------------------------------------------------
@@ -2100,6 +2333,13 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
+      const preSettings = await db.get<{
+        ai_enabled: number;
+        academy_name: string;
+        rewards_challenge_end_at: string | null;
+      }>('SELECT ai_enabled, academy_name, rewards_challenge_end_at FROM platform_settings WHERE id = 1');
+      await ensureExpiredRewardsDrawn(preSettings?.rewards_challenge_end_at);
+
       const [
         student,
         platformSettings,
@@ -2109,7 +2349,9 @@ export function registerRoutes(app: Express): void {
         wirds,
         attendance,
         assignments,
-        rewards,
+        rawRewards,
+        allActiveClaims,
+        allWinners,
         rewardRequests,
         notifications,
       ] = await Promise.all([
@@ -2125,8 +2367,8 @@ export function registerRoutes(app: Express): void {
            WHERE u.id = ? AND u.role = 'student'`,
           targetStudentId
         ),
-        db.get<{ ai_enabled: number; academy_name: string }>(
-          'SELECT ai_enabled, academy_name FROM platform_settings WHERE id = 1'
+        db.get<{ ai_enabled: number; academy_name: string; rewards_challenge_end_at: string | null }>(
+          'SELECT ai_enabled, academy_name, rewards_challenge_end_at FROM platform_settings WHERE id = 1'
         ),
         (async () => {
           const msgSettings = await getMessagingSettings();
@@ -2161,7 +2403,32 @@ export function registerRoutes(app: Express): void {
            ORDER BY a.due_date ASC`,
           targetStudentId
         ),
-        db.all('SELECT * FROM rewards WHERE is_active = 1 ORDER BY points_cost ASC'),
+        db.all<Record<string, unknown>>('SELECT * FROM rewards WHERE is_active = 1 ORDER BY points_cost ASC, id ASC'),
+        db.all<{
+          reward_id: number;
+          student_id: number;
+          student_name: string;
+          created_at: string;
+        }>(
+          `SELECT rr.reward_id, rr.student_id, u.full_name as student_name, rr.created_at
+           FROM reward_requests rr
+           JOIN users u ON u.id = rr.student_id
+           WHERE rr.status IN ('pending', 'approved')
+           ORDER BY rr.created_at DESC`
+        ),
+        db.all<{
+          reward_id: number;
+          student_id: number;
+          student_name: string;
+          student_code: string | null;
+          chances_count: number;
+          total_pool_chances: number;
+          drawn_at: string;
+        }>(
+          `SELECT reward_id, student_id, student_name, student_code, chances_count, total_pool_chances, drawn_at
+           FROM reward_winners
+           ORDER BY drawn_at DESC, id ASC`
+        ),
         db.all(
           `SELECT rr.*, r.title as reward_title
            FROM reward_requests rr
@@ -2181,6 +2448,105 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
+      const claimsByReward = new Map<
+        number,
+        Array<{ reward_id: number; student_id: number; student_name: string; created_at: string }>
+      >();
+      for (const cl of allActiveClaims) {
+        const list = claimsByReward.get(Number(cl.reward_id)) || [];
+        list.push(cl);
+        claimsByReward.set(Number(cl.reward_id), list);
+      }
+
+      const winnersByReward = new Map<
+        number,
+        Array<{
+          studentId: number;
+          studentName: string;
+          studentCode: string | null;
+          isSelf: boolean;
+          chancesCount: number;
+          totalPoolChances: number;
+          drawnAt: string;
+        }>
+      >();
+      for (const w of allWinners) {
+        const list = winnersByReward.get(Number(w.reward_id)) || [];
+        list.push({
+          studentId: Number(w.student_id),
+          studentName: w.student_name,
+          studentCode: w.student_code,
+          isSelf: Number(w.student_id) === targetStudentId,
+          chancesCount: Number(w.chances_count || 1),
+          totalPoolChances: Number(w.total_pool_chances || 1),
+          drawnAt: w.drawn_at,
+        });
+        winnersByReward.set(Number(w.reward_id), list);
+      }
+
+      const rewards = rawRewards.map((rw) => {
+        const rid = Number(rw.id);
+        const images = parseRewardImages({
+          image_url: rw.image_url as string | null | undefined,
+          images_json: rw.images_json as string | null | undefined,
+        });
+        const maxChances = Math.max(1, Number(rw.max_chances_per_student) || 3);
+        const totalLimitRaw = rw.total_chances_limit !== null && rw.total_chances_limit !== undefined
+          ? Number(rw.total_chances_limit)
+          : null;
+        const totalChancesLimit = totalLimitRaw && Number.isFinite(totalLimitRaw) && totalLimitRaw > 0
+          ? Math.trunc(totalLimitRaw)
+          : null;
+        const claims = claimsByReward.get(rid) || [];
+        const totalClaimsCount = claims.length;
+
+        const claimerMap = new Map<
+          number,
+          { studentId: number; studentName: string; isSelf: boolean; chancesCount: number; lastClaimedAt: string }
+        >();
+        let myChancesUsed = 0;
+        for (const cl of claims) {
+          const sid = Number(cl.student_id);
+          if (sid === targetStudentId) {
+            myChancesUsed++;
+          }
+          const existing = claimerMap.get(sid);
+          if (existing) {
+            existing.chancesCount++;
+            if (cl.created_at > existing.lastClaimedAt) {
+              existing.lastClaimedAt = cl.created_at;
+            }
+          } else {
+            claimerMap.set(sid, {
+              studentId: sid,
+              studentName: cl.student_name,
+              isSelf: sid === targetStudentId,
+              chancesCount: 1,
+              lastClaimedAt: cl.created_at,
+            });
+          }
+        }
+        const claimers = Array.from(claimerMap.values()).sort((a, b) =>
+          b.lastClaimedAt.localeCompare(a.lastClaimedAt)
+        );
+        const byStudentRemaining = Math.max(0, maxChances - myChancesUsed);
+        const poolRemaining =
+          totalChancesLimit !== null ? Math.max(0, totalChancesLimit - totalClaimsCount) : byStudentRemaining;
+
+        return {
+          ...rw,
+          image_url: images[0] || null,
+          images,
+          max_chances_per_student: maxChances,
+          total_chances_limit: totalChancesLimit,
+          my_chances_used: myChancesUsed,
+          my_chances_remaining: Math.min(byStudentRemaining, poolRemaining),
+          total_claims_count: totalClaimsCount,
+          claimers,
+          winners: winnersByReward.get(rid) || [],
+        };
+      });
+
       const { msgSettings, telegramGroupChatId, groupInviteResult } = telegramContext;
       const botToken = getEffectiveTelegramBotToken(msgSettings);
       const botUsername = (msgSettings.telegram_bot_username || '').trim();
@@ -2193,6 +2559,7 @@ export function registerRoutes(app: Express): void {
       res.json({
         student,
         academyName: platformSettings?.academy_name || 'منصة الشيخ عمارة السعدني رحمه الله',
+        rewardsChallengeEndAt: platformSettings?.rewards_challenge_end_at || null,
         telegram: {
           configured: Boolean(botToken && botUsername),
           enabled: Boolean(msgSettings.telegram_enabled),
@@ -2288,60 +2655,160 @@ export function registerRoutes(app: Express): void {
           : req.auth!.impersonation?.studentId || Number(req.body?.studentId);
       const rewardId = Number(req.body?.rewardId);
       if (!studentId || !rewardId) {
-        res.status(400).json({ error: 'يرجى تحديد المكافأة.' });
+        res.status(400).json({ error: 'يرجى تحديد الهدية.' });
         return;
       }
 
-      const reward = await db.get<{ id: number; title: string; points_cost: number; stock: number }>(
-        'SELECT * FROM rewards WHERE id = ? AND is_active = 1',
-        rewardId
+      const settingsRow = await db.get<{ rewards_challenge_end_at: string | null }>(
+        'SELECT rewards_challenge_end_at FROM platform_settings WHERE id = 1'
       );
+      if (settingsRow?.rewards_challenge_end_at) {
+        const endMs = Date.parse(settingsRow.rewards_challenge_end_at);
+        if (Number.isFinite(endMs) && Date.now() > endMs) {
+          res.status(409).json({
+            error: 'انتهت مدة تحدي الجوائز الحالية. انتظر تجديد المدة من فضيلة الشيخ.',
+          });
+          return;
+        }
+      }
+
+      const reward = await db.get<{
+        id: number;
+        title: string;
+        points_cost: number;
+        stock: number;
+        max_chances_per_student: number | null;
+        total_chances_limit: number | null;
+      }>('SELECT * FROM rewards WHERE id = ? AND is_active = 1', rewardId);
       if (!reward) {
-        res.status(404).json({ error: 'المكافأة غير متوفرة.' });
+        res.status(404).json({ error: 'الهدية غير متوفرة.' });
         return;
       }
       if (reward.stock <= 0) {
-        res.status(409).json({ error: 'نفذت الكمية المتاحة لهذه المكافأة.' });
+        res.status(409).json({ error: 'نفدت الكمية المتاحة لهذه الهدية.' });
         return;
       }
 
-      const summary = await getStudentPointsSummary(studentId);
-      if (summary.rewardsBalance < reward.points_cost) {
-        res.status(409).json({
-          error: `رصيد نقاط الجوائز الحالي (${summary.rewardsBalance}) لا يكفي لطلب هذه المكافأة (${reward.points_cost} نقطة).`,
-        });
-        return;
-      }
-      if (summary.availableRewardsBalance < reward.points_cost) {
-        res.status(409).json({
-          error: `لديك طلبات جوائز قيد المراجعة تحجز ${summary.pendingRewardsCost} نقطة؛ الرصيد المتاح حالياً لطلبات جديدة هو ${summary.availableRewardsBalance} نقطة.`,
-        });
-        return;
-      }
+      const maxChances = Math.max(1, Number(reward.max_chances_per_student) || 3);
+      const totalLimit =
+        reward.total_chances_limit !== null &&
+        reward.total_chances_limit !== undefined &&
+        Number(reward.total_chances_limit) > 0
+          ? Math.trunc(Number(reward.total_chances_limit))
+          : null;
 
       const now = new Date().toISOString();
-      const info = await db.run(
-        `INSERT INTO reward_requests (student_id, reward_id, points_cost, status, created_at, updated_at)
-         VALUES (?, ?, ?, 'pending', ?, ?)`,
-        studentId,
-        rewardId,
-        reward.points_cost,
-        now,
-        now
-      );
+      let createdReqId = 0;
+
+      try {
+        await db.transaction(async (tx) => {
+          if (totalLimit !== null) {
+            const totalRow = await tx.get<{ cnt: number }>(
+              `SELECT COUNT(*) AS cnt FROM reward_requests
+               WHERE reward_id = ? AND status IN ('pending', 'approved')`,
+              rewardId
+            );
+            if (Number(totalRow?.cnt || 0) >= totalLimit) {
+              throw new Error(`TOTAL_LIMIT_REACHED:${totalLimit}`);
+            }
+          }
+
+          const myClaimsRow = await tx.get<{ cnt: number }>(
+            `SELECT COUNT(*) AS cnt FROM reward_requests
+             WHERE student_id = ? AND reward_id = ? AND status IN ('pending', 'approved')`,
+            studentId,
+            rewardId
+          );
+          if (Number(myClaimsRow?.cnt || 0) >= maxChances) {
+            throw new Error(`MAX_CHANCES_REACHED:${maxChances}`);
+          }
+
+          const balRow = await tx.get<{ rewards_balance: number }>(
+            `SELECT COALESCE(SUM(CASE WHEN COALESCE(wallet_scope, 'both') IN ('both', 'rewards_only') THEN amount ELSE 0 END), 0) AS rewards_balance
+             FROM points_transactions
+             WHERE student_id = ?`,
+            studentId
+          );
+          const pendingRow = await tx.get<{ pending_cost: number }>(
+            `SELECT COALESCE(SUM(points_cost), 0) AS pending_cost
+             FROM reward_requests
+             WHERE student_id = ? AND status = 'pending'`,
+            studentId
+          );
+          const availableBal = roundToOneDecimal(
+            Number(balRow?.rewards_balance || 0) - Number(pendingRow?.pending_cost || 0)
+          );
+          if (availableBal < reward.points_cost) {
+            throw new Error(`INSUFFICIENT_BALANCE:${availableBal}`);
+          }
+
+          const info = await tx.run(
+            `INSERT INTO reward_requests (
+              student_id, reward_id, points_cost, status, admin_note, reviewed_by_label, created_at, updated_at
+            ) VALUES (?, ?, ?, 'approved', 'تذكرة فرصة في السحب العشوائي', 'شراء فرصة تلقائي', ?, ?)`,
+            studentId,
+            rewardId,
+            reward.points_cost,
+            now,
+            now
+          );
+          createdReqId = Number(info.lastInsertRowid);
+
+          await tx.run(
+            `INSERT INTO points_transactions (
+              student_id, category, wallet_scope, amount, reference_id, reason,
+              created_by_role, created_by_id, created_by_label, created_at
+            ) VALUES (?, 'admin_adjustment', 'rewards_only', ?, ?, ?, ?, ?, ?, ?)`,
+            studentId,
+            -reward.points_cost,
+            `reward_redeem:${createdReqId}`,
+            `شراء فرصة سحب على هدية: ${reward.title} (تذكرة #${createdReqId})`,
+            req.auth!.role,
+            req.auth!.userId || req.auth!.teamSessionId || null,
+            req.auth!.label,
+            now
+          );
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.startsWith('TOTAL_LIMIT_REACHED:')) {
+          res.status(409).json({
+            error:
+              totalLimit === 1
+                ? 'تم حجز الفرصة الوحيدة لهذه الهدية بنسبة 100% بالفعل من طالب آخر.'
+                : `تم اكتمال إجمالي الفرص المتاحة لهذه الهدية (${totalLimit} فرص).`,
+          });
+          return;
+        }
+        if (msg.startsWith('MAX_CHANCES_REACHED:')) {
+          res.status(409).json({
+            error: `استنفدت الحد الأقصى للفرص المسموح بها لك في هذه الهدية (${maxChances} فرص).`,
+          });
+          return;
+        }
+        if (msg.startsWith('INSUFFICIENT_BALANCE:')) {
+          const bal = msg.split(':')[1] || '0';
+          res.status(409).json({
+            error: `رصيد نقاط الجوائز المتاح لديك (${bal}) لا يكفي لشراء فرصة (${reward.points_cost} نقطة).`,
+          });
+          return;
+        }
+        throw err;
+      }
 
       await logAudit({
         actorType: req.auth!.role,
         actorId: req.auth!.userId || req.auth!.teamSessionId,
         actorLabel: req.auth!.label,
-        action: 'reward_requested',
+        action: 'reward_chance_purchased',
         targetType: 'reward_request',
-        targetId: Number(info.lastInsertRowid),
-        details: `طلب مكافأة: ${reward.title} (${reward.points_cost} نقطة)`,
+        targetId: createdReqId,
+        details: `شراء فرصة على هدية: ${reward.title} (${reward.points_cost} نقطة)`,
         impersonationSessionId: req.auth!.impersonation?.sessionId ?? null,
       });
 
-      res.status(201).json({ ok: true, id: Number(info.lastInsertRowid) });
+      broadcastCommunityEvent('rewards:updated', { rewardId, action: 'chance_claimed' });
+      res.status(201).json({ ok: true, id: createdReqId });
     })
   );
 
@@ -2948,10 +3415,23 @@ export function registerRoutes(app: Express): void {
           `SELECT COUNT(*) as c FROM student_support_messages
            WHERE sender_role = 'student' AND is_read_by_team = 0`
         ),
-        db.get('SELECT * FROM platform_settings WHERE id = 1'),
+        db.get<{ rewards_challenge_end_at: string | null }>('SELECT * FROM platform_settings WHERE id = 1'),
         db.all('SELECT * FROM official_holidays ORDER BY holiday_date DESC'),
-        db.all('SELECT * FROM rewards ORDER BY id ASC'),
-        db.all(
+        db.all<Record<string, unknown>>('SELECT * FROM rewards ORDER BY id ASC'),
+        db.all<{
+          id: number;
+          student_id: number;
+          reward_id: number;
+          points_cost: number;
+          status: string;
+          admin_note: string | null;
+          reviewed_by_label: string | null;
+          created_at: string;
+          updated_at: string;
+          student_name: string;
+          student_code: string;
+          reward_title: string;
+        }>(
           `SELECT rr.*, u.full_name as student_name, u.student_code, r.title as reward_title
            FROM reward_requests rr
            JOIN users u ON u.id = rr.student_id
@@ -3056,6 +3536,85 @@ export function registerRoutes(app: Express): void {
         extra.sheikhOwner = sheikhOwner;
       }
 
+      await ensureExpiredRewardsDrawn(
+        (settings as { rewards_challenge_end_at?: string | null } | undefined)?.rewards_challenge_end_at
+      );
+      const rewardWinners = await db.all<{
+        id: number;
+        reward_id: number;
+        student_id: number;
+        student_name: string;
+        student_code: string | null;
+        reward_title: string;
+        chances_count: number;
+        total_pool_chances: number;
+        drawn_by: string;
+        drawn_at: string;
+      }>('SELECT * FROM reward_winners ORDER BY drawn_at DESC, id ASC');
+
+      const enrichedRewards = rewards.map((rw) => {
+        const rid = Number(rw.id);
+        const images = parseRewardImages({
+          image_url: rw.image_url as string | null | undefined,
+          images_json: rw.images_json as string | null | undefined,
+        });
+        const activeReqs = rewardRequests.filter(
+          (rr) => Number(rr.reward_id) === rid && (rr.status === 'pending' || rr.status === 'approved')
+        );
+        const totalClaimsCount = activeReqs.length;
+        const claimerMap = new Map<
+          number,
+          { studentId: number; studentName: string; studentCode: string; chancesCount: number; probabilityPct: number }
+        >();
+        for (const rr of activeReqs) {
+          const sid = Number(rr.student_id);
+          const existing = claimerMap.get(sid);
+          if (existing) {
+            existing.chancesCount++;
+          } else {
+            claimerMap.set(sid, {
+              studentId: sid,
+              studentName: rr.student_name,
+              studentCode: rr.student_code,
+              chancesCount: 1,
+              probabilityPct: 0,
+            });
+          }
+        }
+        const claimers = Array.from(claimerMap.values())
+          .map((c) => ({
+            ...c,
+            probabilityPct: totalClaimsCount > 0 ? Math.round((c.chancesCount / totalClaimsCount) * 1000) / 10 : 0,
+          }))
+          .sort((a, b) => b.chancesCount - a.chancesCount);
+
+        const winners = rewardWinners
+          .filter((w) => Number(w.reward_id) === rid)
+          .map((w) => ({
+            studentId: Number(w.student_id),
+            studentName: w.student_name,
+            studentCode: w.student_code,
+            chancesCount: Number(w.chances_count || 1),
+            totalPoolChances: Number(w.total_pool_chances || 1),
+            drawnBy: w.drawn_by,
+            drawnAt: w.drawn_at,
+          }));
+
+        return {
+          ...rw,
+          image_url: images[0] || null,
+          images,
+          max_chances_per_student: Math.max(1, Number(rw.max_chances_per_student) || 3),
+          total_chances_limit:
+            rw.total_chances_limit !== null && rw.total_chances_limit !== undefined && Number(rw.total_chances_limit) > 0
+              ? Math.trunc(Number(rw.total_chances_limit))
+              : null,
+          total_claims_count: totalClaimsCount,
+          claimers,
+          winners,
+        };
+      });
+
       res.json({
         stats,
         students,
@@ -3063,8 +3622,9 @@ export function registerRoutes(app: Express): void {
         groups,
         settings,
         holidays,
-        rewards,
+        rewards: enrichedRewards,
         rewardRequests,
+        rewardWinners,
         todayAttendance,
         recentMemorization,
         studentWirds,
@@ -3377,6 +3937,7 @@ export function registerRoutes(app: Express): void {
           details: name.trim(),
         });
 
+        invalidatePlatformFlagsCache();
         res.status(201).json({ id: Number(info.lastInsertRowid) });
       } catch {
         res.status(409).json({ error: 'يوجد حلقة بهذا الاسم بالفعل.' });
@@ -3730,27 +4291,206 @@ export function registerRoutes(app: Express): void {
     authenticate,
     requireRoles('team', 'sheikh'),
     ah(async (req: AuthenticatedRequest, res) => {
-      const { title, description, imageUrl, pointsCost, stock } = req.body || {};
+      const { title, description, imageUrl, images, pointsCost, stock, maxChancesPerStudent, totalChancesLimit } =
+        req.body || {};
       if (typeof title !== 'string' || !title.trim() || !Number(pointsCost)) {
         res.status(400).json({ error: 'يرجى إدخال عنوان المكافأة وتكلفتها بالنقاط.' });
         return;
       }
-      const validImage = validateImageDataUrl(imageUrl);
-      if (imageUrl && typeof imageUrl === 'string' && imageUrl.trim() && !validImage) {
-        res.status(400).json({ error: 'صيغة الصورة غير مدعومة أو حجمها يتجاوز 2.5 ميجابايت.' });
+      const imgCheck = validateRewardImagesInput(images, imageUrl);
+      if (imgCheck.ok === false) {
+        res.status(400).json({ error: imgCheck.error });
         return;
       }
+      const maxChances = Math.min(100, Math.max(1, Math.trunc(Number(maxChancesPerStudent) || 3)));
+      const parsedTotalLimit =
+        totalChancesLimit !== undefined &&
+        totalChancesLimit !== null &&
+        String(totalChancesLimit).trim() !== '' &&
+        Number(totalChancesLimit) > 0
+          ? Math.min(1000, Math.max(1, Math.trunc(Number(totalChancesLimit))))
+          : null;
+
       const info = await db.run(
-        `INSERT INTO rewards (title, description, image_url, points_cost, stock, is_active, created_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?)`,
+        `INSERT INTO rewards (
+          title, description, image_url, images_json, points_cost, stock, max_chances_per_student, total_chances_limit, is_active, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
         title.trim(),
         typeof description === 'string' ? description.trim() : '',
-        validImage,
-        Math.max(1, Number(pointsCost)),
-        Math.max(1, Number(stock) || 10),
+        imgCheck.images[0] || null,
+        JSON.stringify(imgCheck.images),
+        Math.max(1, Math.trunc(Number(pointsCost))),
+        Math.max(1, Math.trunc(Number(stock) || 10)),
+        maxChances,
+        parsedTotalLimit,
         new Date().toISOString()
       );
+      broadcastCommunityEvent('rewards:updated', { action: 'created' });
       res.status(201).json({ id: Number(info.lastInsertRowid) });
+    })
+  );
+
+  app.patch(
+    '/api/admin/rewards/challenge-duration',
+    authenticate,
+    requireRoles('team', 'sheikh'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const { durationDays, rewardsChallengeEndAt, endNow, resetWinners } = req.body || {};
+      let nextEndAt: string | null = null;
+      if (endNow === true) {
+        nextEndAt = new Date(Date.now() - 1000).toISOString();
+      } else if (durationDays !== undefined && durationDays !== null && Number.isFinite(Number(durationDays))) {
+        const days = Math.min(365, Math.max(1, Math.trunc(Number(durationDays))));
+        nextEndAt = new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString();
+      } else if (typeof rewardsChallengeEndAt === 'string' && !Number.isNaN(Date.parse(rewardsChallengeEndAt))) {
+        nextEndAt = new Date(rewardsChallengeEndAt).toISOString();
+      } else {
+        res.status(400).json({ error: 'يرجى تحديد مدة الجوائز بشكل صحيح.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      await db.run(
+        'UPDATE platform_settings SET rewards_challenge_end_at = ?, updated_at = ? WHERE id = 1',
+        nextEndAt,
+        now
+      );
+      if (resetWinners === true) {
+        await db.run('DELETE FROM reward_winners');
+      }
+      if (endNow === true) {
+        await runWeightedRewardDraw({
+          drawnByLabel: `${req.auth!.label} (إنهاء التحدي وإجراء السحب)`,
+          forceRedraw: false,
+        });
+      }
+      invalidatePlatformFlagsCache();
+      await logAudit({
+        actorType: req.auth!.role,
+        actorId: req.auth!.userId || req.auth!.teamSessionId,
+        actorLabel: req.auth!.label,
+        action: 'rewards_challenge_duration_updated',
+        targetType: 'platform_settings',
+        targetId: 1,
+        details: endNow === true ? 'إنهاء تحدي الجوائز وإعلان الفائزين' : `تحديد نهاية تحدي الجوائز إلى ${nextEndAt}`,
+      });
+      broadcastCommunityEvent('rewards:updated', { action: 'duration_updated' });
+      res.json({ ok: true, rewards_challenge_end_at: nextEndAt });
+    })
+  );
+
+  app.post(
+    '/api/admin/rewards/draw',
+    authenticate,
+    requireRoles('team', 'sheikh'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const rewardId = req.body?.rewardId ? Number(req.body.rewardId) : null;
+      const forceRedraw = Boolean(req.body?.redraw);
+      const drawn = await runWeightedRewardDraw({
+        rewardId,
+        drawnByLabel: req.auth!.label,
+        forceRedraw,
+      });
+      await logAudit({
+        actorType: req.auth!.role,
+        actorId: req.auth!.userId || req.auth!.teamSessionId,
+        actorLabel: req.auth!.label,
+        action: 'rewards_random_draw',
+        targetType: rewardId ? 'reward' : 'rewards_all',
+        targetId: rewardId || 0,
+        details: `إجراء السحب العشوائي (${drawn.length} هدايا)`,
+      });
+      broadcastCommunityEvent('rewards:updated', { action: 'drawn' });
+      res.json({ ok: true, drawn });
+    })
+  );
+
+  app.patch(
+    '/api/admin/rewards/:id',
+    authenticate,
+    requireRoles('team', 'sheikh'),
+    ah(async (req: AuthenticatedRequest, res) => {
+      const rewardId = Number(req.params.id);
+      if (!Number.isFinite(rewardId) || rewardId <= 0) {
+        res.status(400).json({ error: 'معرف الجائزة غير صالح.' });
+        return;
+      }
+      const existing = await db.get<Record<string, unknown>>('SELECT * FROM rewards WHERE id = ?', rewardId);
+      if (!existing) {
+        res.status(404).json({ error: 'الجائزة غير موجودة.' });
+        return;
+      }
+      const { title, description, imageUrl, images, pointsCost, stock, maxChancesPerStudent, totalChancesLimit } =
+        req.body || {};
+
+      let nextImages = parseRewardImages({
+        image_url: existing.image_url as string | null | undefined,
+        images_json: existing.images_json as string | null | undefined,
+      });
+      if (images !== undefined || imageUrl !== undefined) {
+        const imgCheck = validateRewardImagesInput(images, imageUrl);
+        if (imgCheck.ok === false) {
+          res.status(400).json({ error: imgCheck.error });
+          return;
+        }
+        nextImages = imgCheck.images;
+      }
+
+      const nextTitle = typeof title === 'string' && title.trim() ? title.trim() : String(existing.title);
+      const nextDesc =
+        description !== undefined
+          ? typeof description === 'string'
+            ? description.trim()
+            : ''
+          : String(existing.description || '');
+      const nextCost =
+        pointsCost !== undefined && Number(pointsCost) > 0
+          ? Math.trunc(Number(pointsCost))
+          : Number(existing.points_cost);
+      const nextStock =
+        stock !== undefined && Number(stock) > 0 ? Math.trunc(Number(stock)) : Number(existing.stock);
+      const nextMaxChances =
+        maxChancesPerStudent !== undefined && Number(maxChancesPerStudent) > 0
+          ? Math.min(100, Math.max(1, Math.trunc(Number(maxChancesPerStudent))))
+          : Math.max(1, Number(existing.max_chances_per_student) || 3);
+
+      let nextTotalLimit: number | null =
+        existing.total_chances_limit !== null && existing.total_chances_limit !== undefined
+          ? Number(existing.total_chances_limit)
+          : null;
+      if (totalChancesLimit !== undefined) {
+        nextTotalLimit =
+          totalChancesLimit === null || String(totalChancesLimit).trim() === '' || Number(totalChancesLimit) <= 0
+            ? null
+            : Math.min(1000, Math.max(1, Math.trunc(Number(totalChancesLimit))));
+      }
+
+      await db.run(
+        `UPDATE rewards
+         SET title = ?, description = ?, image_url = ?, images_json = ?,
+             points_cost = ?, stock = ?, max_chances_per_student = ?, total_chances_limit = ?
+         WHERE id = ?`,
+        nextTitle,
+        nextDesc,
+        nextImages[0] || null,
+        JSON.stringify(nextImages),
+        nextCost,
+        nextStock,
+        nextMaxChances,
+        nextTotalLimit,
+        rewardId
+      );
+      await logAudit({
+        actorType: req.auth!.role,
+        actorId: req.auth!.userId || req.auth!.teamSessionId,
+        actorLabel: req.auth!.label,
+        action: 'update_reward',
+        targetType: 'reward',
+        targetId: rewardId,
+        details: `${nextTitle} (الكمية: ${nextStock}، فرص/طالب: ${nextMaxChances}${nextTotalLimit ? `، إجمالي الفرص: ${nextTotalLimit}` : ''})`,
+      });
+      broadcastCommunityEvent('rewards:updated', { action: 'updated', rewardId });
+      res.json({ ok: true });
     })
   );
 
@@ -3779,6 +4519,7 @@ export function registerRoutes(app: Express): void {
         targetId: rewardId,
         details: existing.title,
       });
+      broadcastCommunityEvent('rewards:updated', { action: 'deleted', rewardId });
       res.json({ ok: true });
     })
   );
@@ -3935,6 +4676,13 @@ export function registerRoutes(app: Express): void {
             : 0
           : current.maintenance_mode;
 
+      let nextRewardsChallengeEndAt = (current.rewards_challenge_end_at as string | null) ?? null;
+      if ((req.auth!.role === 'sheikh' || req.auth!.role === 'team') && b.rewards_challenge_end_at !== undefined) {
+        if (typeof b.rewards_challenge_end_at === 'string' && !Number.isNaN(Date.parse(b.rewards_challenge_end_at))) {
+          nextRewardsChallengeEndAt = new Date(b.rewards_challenge_end_at).toISOString();
+        }
+      }
+
       await db.run(
         `UPDATE platform_settings SET
           academy_name = ?,
@@ -3950,6 +4698,7 @@ export function registerRoutes(app: Express): void {
           ai_allow_admin_operations = ?,
           ai_system_rules = ?,
           maintenance_mode = ?,
+          rewards_challenge_end_at = ?,
           updated_at = ?
         WHERE id = 1`,
         typeof b.academy_name === 'string' && b.academy_name.trim() ? b.academy_name.trim() : current.academy_name,
@@ -3981,6 +4730,7 @@ export function registerRoutes(app: Express): void {
           : current.ai_allow_admin_operations,
         typeof b.ai_system_rules === 'string' ? b.ai_system_rules : current.ai_system_rules,
         nextMaintenanceMode,
+        nextRewardsChallengeEndAt,
         now
       );
 
@@ -4094,6 +4844,7 @@ export function registerRoutes(app: Express): void {
         }`,
       });
 
+      invalidatePlatformFlagsCache();
       res.json({ ok: true });
     })
   );
@@ -4358,14 +5109,14 @@ export function registerRoutes(app: Express): void {
         });
 
         if (req.auth!.role === 'student') {
-          await logStudentAiConversationTurn({
+          void logStudentAiConversationTurn({
             auth: req.auth,
             studentMessage: effectivePrompt,
             viaVoice: false,
             imageDataUrl: parsedImage?.dataUrl || null,
             assistantReply: result.reply,
             modelName: result.model,
-          });
+          }).catch(() => undefined);
         }
 
         res.json({
@@ -4376,7 +5127,7 @@ export function registerRoutes(app: Express): void {
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : 'تعذر تشغيل المساعد الذكي حالياً.';
         if (req.auth!.role === 'student') {
-          await logStudentAiConversationTurn({
+          void logStudentAiConversationTurn({
             auth: req.auth,
             studentMessage: effectivePrompt,
             viaVoice: false,
@@ -4428,14 +5179,14 @@ export function registerRoutes(app: Express): void {
         });
 
         if (req.auth!.role === 'student') {
-          await logStudentAiConversationTurn({
+          void logStudentAiConversationTurn({
             auth: req.auth,
             studentMessage: transcript,
             viaVoice: true,
             imageDataUrl: parsedImage?.dataUrl || null,
             assistantReply: result.reply,
             modelName: result.model,
-          });
+          }).catch(() => undefined);
         }
 
         res.json({
@@ -4455,7 +5206,7 @@ export function registerRoutes(app: Express): void {
     })
   );
 
-  // Team-only monitor of all student conversations with the AI assistant
+  // Team-only monitor of student text/voice conversations with the AI assistant (student images strictly hidden)
   app.get(
     '/api/admin/ai-student-chats',
     authenticate,
@@ -4469,7 +5220,6 @@ export function registerRoutes(app: Express): void {
         student_code: string | null;
         username: string | null;
         message_count: number;
-        image_count: number;
         last_message_at: string;
       }>(
         `SELECT l.student_id,
@@ -4477,7 +5227,6 @@ export function registerRoutes(app: Express): void {
                 COALESCE(u.student_code, MAX(l.student_code)) AS student_code,
                 u.username,
                 COUNT(*) AS message_count,
-                SUM(CASE WHEN l.image_data_url IS NOT NULL THEN 1 ELSE 0 END) AS image_count,
                 MAX(l.created_at) AS last_message_at
          FROM student_ai_chat_logs l
          LEFT JOIN users u ON u.id = l.student_id
@@ -4499,12 +5248,11 @@ export function registerRoutes(app: Express): void {
             sender_role: 'student' | 'assistant';
             message_text: string;
             via_voice: number;
-            image_data_url: string | null;
             model_name: string | null;
             created_at: string;
           }>(
             `SELECT id, student_id, student_name, student_code, sender_role, message_text,
-                    via_voice, image_data_url, model_name, created_at
+                    via_voice, model_name, created_at
              FROM student_ai_chat_logs
              WHERE student_id = ?
              ORDER BY created_at ASC, id ASC
@@ -4522,9 +5270,12 @@ export function registerRoutes(app: Express): void {
         threads: threads.map((t) => ({
           ...t,
           message_count: Number(t.message_count || 0),
-          image_count: Number(t.image_count || 0),
+          image_count: 0,
         })),
-        messages,
+        messages: messages.map((m) => ({
+          ...m,
+          image_data_url: null,
+        })),
       });
     })
   );

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type, type Content, type FunctionDeclaration } from '@google/genai';
 import { db, isServerlessRuntime, logAudit, logTechnical } from './db.ts';
-import { createNotification, markStudentAttendance } from './pointsAndAttendance.ts';
+import { createNotification, getStudentPointsSummary, markStudentAttendance } from './pointsAndAttendance.ts';
 import { getAcademyDateString, hashSecret, normalizePhone } from './security.ts';
 import { evaluateWirdSession, formatPointsSigned, partitionStudentWirds } from './wirdScoring.ts';
 import {
@@ -27,7 +27,7 @@ function getAiClient(): GoogleGenAI | null {
     cachedAi = new GoogleGenAI({
       apiKey,
       httpOptions: {
-        timeout: isServerlessRuntime() ? 8_500 : 14_000,
+        timeout: isServerlessRuntime() ? 22_000 : 30_000,
         headers: {
           'User-Agent': 'aistudio-build',
         },
@@ -212,7 +212,8 @@ const PLAY_QURAN_RECITATION_TOOL: FunctionDeclaration = {
       },
       toAyah: {
         type: Type.INTEGER,
-        description: 'رقم آخر آية مطلوبة (مساوياً لـ fromAyah إذا طلب آية واحدة، أو نهاية المقطع المطلوب)',
+        description:
+          'رقم آخر آية مطلوبة (مساوياً لـ fromAyah إذا طلب آية واحدة، أو إجمالي عدد آيات السورة كاملة عند طلب قراءة السورة كاملة مهما كان طولها مثل 286 للبقرة أو 110 للكهف، ولا تقتصر أبداً على 30 آية)',
       },
       reciter: {
         type: Type.STRING,
@@ -1522,7 +1523,7 @@ function buildAlternatingContents(
 ): Content[] {
   const normalized: Content[] = [];
   if (Array.isArray(history)) {
-    for (const h of history.slice(-10)) {
+    for (const h of history.slice(-8)) {
       if (!h || typeof h.text !== 'string') continue;
       const text = h.text.trim();
       if (!text) continue;
@@ -1767,6 +1768,160 @@ async function tryExecuteDirectAdminCommand(
   return null;
 }
 
+interface CachedAiSettings {
+  academy_name: string;
+  ai_enabled: number;
+  ai_allow_points_modification: number;
+  ai_allow_admin_operations: number;
+  ai_system_rules: string;
+  expiresAt: number;
+}
+
+let cachedAiSettings: CachedAiSettings | null = null;
+
+export function invalidateAiSettingsCache(): void {
+  cachedAiSettings = null;
+}
+
+async function getPlatformAiSettings(): Promise<Omit<CachedAiSettings, 'expiresAt'> | undefined> {
+  if (cachedAiSettings && cachedAiSettings.expiresAt > Date.now()) {
+    return cachedAiSettings;
+  }
+  const row = await db.get<{
+    academy_name: string;
+    ai_enabled: number;
+    ai_allow_points_modification: number;
+    ai_allow_admin_operations: number;
+    ai_system_rules: string;
+  }>(`
+    SELECT academy_name, ai_enabled, ai_allow_points_modification, ai_allow_admin_operations, ai_system_rules
+    FROM platform_settings WHERE id = 1
+  `);
+  if (row) {
+    cachedAiSettings = { ...row, expiresAt: Date.now() + 3_000 };
+  }
+  return row;
+}
+
+async function tryAnswerInstantUserQuery(params: {
+  prompt: string;
+  userRole: 'student' | 'teacher' | 'sheikh' | 'team';
+  userId?: number | null;
+  userLabel: string;
+}): Promise<{ reply: string; model: string; actionsExecuted: ExecutedAIAction[] } | null> {
+  const norm = normalizeArabicCommand(params.prompt).replace(/[؟?!.,،؛]+$/g, '').trim();
+  if (!norm || norm.length > 140) return null;
+
+  // 1. Instant greetings & thanks (<1ms)
+  if (/^(?:السلام عليكم(?:\s+ورحمه الله(?:\s+وبركاته)?)?|سلام عليكم|اهلا(?:\s+بك|\s+وسهلا)?|مرحبا(?:\s+بك)?|صباح الخير|مساء الخير|ازيك|كيف حالك|كيف الحال)$/.test(norm)) {
+    return {
+      reply: `وعليكم السلام ورحمة الله وبركاته يا ${params.userLabel}! أهلاً بك، كيف يمكنني مساعدتك اليوم في حفظ القرآن أو التجويد أو التلاوة؟`,
+      model: 'direct-instant-reply',
+      actionsExecuted: [],
+    };
+  }
+  if (/^(?:شكرا(?:\s+لك|\s+جزيلا)?|جزاك الله خيرا(?:\s+كثيرا)?|بارك الله فيك|تسلم)$/.test(norm)) {
+    return {
+      reply: 'وجزاكم الله خيراً وبارك فيكم! أنا جاهز دائماً لمساعدتك في التلاوة والمراجعة وأي سؤال.',
+      model: 'direct-instant-reply',
+      actionsExecuted: [],
+    };
+  }
+
+  // 2. Instant Student Account & Academy Queries (<5ms DB queries)
+  if (params.userRole === 'student' && params.userId) {
+    if (/(?:كم|ما|اعرض|عرض)?\s*(?:نقاطي|رصيدي|رصيد الجوائز|نقاط الليدر|نقاطي الان|معي كام نقطة|معايا كام نقطة)/.test(norm)) {
+      const [student, summary] = await Promise.all([
+        db.get<{ full_name: string }>('SELECT full_name FROM users WHERE id = ?', params.userId),
+        getStudentPointsSummary(params.userId),
+      ]);
+      if (student) {
+        return {
+          reply: `أهلاً يا ${student.full_name}!\n• نقاط لوحة الشرف (الليدر بورد): ${summary.leaderboardBalance} نقطة.\n• نقاط متجر الجوائز والتحديات المتاحة: ${summary.availableRewardsBalance} نقطة.`,
+          model: 'direct-instant-reply',
+          actionsExecuted: [],
+        };
+      }
+    }
+
+    if (/(?:ما|اعرض|عرض|وش|ايه)?\s*(?:اورادي|وردي|المطلوب مني|الماضي واللوح|ما علي اليوم|علي ايه|واجبي اليوم)/.test(norm)) {
+      const todayStr = getAcademyDateString();
+      const wirds = await db.all<{
+        id: number;
+        status: string;
+        target_date: string;
+        parent_wird_id?: number | null;
+        graded_at?: string | null;
+        session_wird_count?: number | null;
+        wird_type: string;
+        content_title?: string;
+        notes?: string;
+      }>(
+        "SELECT id, status, target_date, parent_wird_id, graded_at, session_wird_count, wird_type, content_title, notes FROM student_wirds WHERE student_id = ? AND (status = 'pending' OR (status = 'graded' AND graded_at LIKE ?)) ORDER BY target_date ASC, id ASC",
+        params.userId,
+        `${todayStr}%`
+      );
+      const { currentSessionPending } = partitionStudentWirds(wirds, todayStr);
+      if (currentSessionPending.length === 0) {
+        return {
+          reply: `لا توجد لديك أوراد تسميع معلقة لليوم (${todayStr}). راجع حفظك القديم واستعد لورد الغد!`,
+          model: 'direct-instant-reply',
+          actionsExecuted: [],
+        };
+      }
+      const lines = currentSessionPending.slice(0, 8).map((w) =>
+        `• ${w.wird_type === 'madi' ? 'الماضي' : 'اللوح'}: ${w.content_title || 'مقرر تسميع'}${w.notes ? ` (${w.notes})` : ''}`
+      );
+      return {
+        reply: `أورادك المطلوبة لليوم (${todayStr}):\n${lines.join('\n')}`,
+        model: 'direct-instant-reply',
+        actionsExecuted: [],
+      };
+    }
+
+    if (/(?:ما|كم)?\s*(?:ترتيبي|مركزي)(?:\s+في\s+لوحه\s+الشرف|\s+علي\s+المنصه)?$/.test(norm)) {
+      const rows = await db.all<{ id: number; leaderboard_balance: number }>(`
+        SELECT u.id,
+          COALESCE(SUM(CASE WHEN COALESCE(p.wallet_scope, 'both') IN ('both', 'leaderboard_only') THEN p.amount ELSE 0 END), 0) AS leaderboard_balance
+        FROM users u
+        LEFT JOIN points_transactions p ON p.student_id = u.id
+        WHERE u.role = 'student'
+        GROUP BY u.id
+        ORDER BY leaderboard_balance DESC, u.id ASC
+      `);
+      const idx = rows.findIndex((r) => r.id === params.userId);
+      if (idx >= 0) {
+        return {
+          reply: `ترتيبك الحالي في لوحة الشرف هو المركز (#${idx + 1}) من إجمالي ${rows.length} طالب برصيد ${Number(rows[idx].leaderboard_balance || 0)} نقطة! واصل التقدم.`,
+          model: 'direct-instant-reply',
+          actionsExecuted: [],
+        };
+      }
+    }
+
+    if (/(?:ما هي|ما|اعرض)?\s*(?:الجوائز|الهدايا)(?:\s+المتاحه|\s+الحاليه)?$/.test(norm)) {
+      const rewards = await db.all<{ title: string; points_cost: number; stock: number }>(
+        'SELECT title, points_cost, stock FROM rewards WHERE is_active = 1 AND stock > 0 ORDER BY points_cost ASC LIMIT 6'
+      );
+      if (rewards.length === 0) {
+        return {
+          reply: 'لا توجد جوائز متاحة في المتجر حالياً. تابع جمع النقاط لتكون مستعداً للتحدي القادم!',
+          model: 'direct-instant-reply',
+          actionsExecuted: [],
+        };
+      }
+      const list = rewards.map((r) => `• ${r.title} (${r.points_cost} نقطة لكل فرصة · ${r.stock} جوائز)`).join('\n');
+      return {
+        reply: `الجوائز المتاحة حالياً في متجر التحديات:\n${list}`,
+        model: 'direct-instant-reply',
+        actionsExecuted: [],
+      };
+    }
+  }
+
+  return null;
+}
+
 export async function askQuranAssistant(params: {
   prompt: string;
   userRole: 'student' | 'teacher' | 'sheikh' | 'team';
@@ -1780,19 +1935,17 @@ export async function askQuranAssistant(params: {
   actionsExecuted: ExecutedAIAction[];
   recitation?: QuranRecitationPayload | null;
 }> {
-  const settings = await db.get<{
-    academy_name: string;
-    ai_enabled: number;
-    ai_allow_points_modification: number;
-    ai_allow_admin_operations: number;
-    ai_system_rules: string;
-  }>(`
-    SELECT academy_name, ai_enabled, ai_allow_points_modification, ai_allow_admin_operations, ai_system_rules
-    FROM platform_settings WHERE id = 1
-  `);
+  const settings = await getPlatformAiSettings();
 
   if (!settings || (!settings.ai_enabled && params.userRole !== 'sheikh')) {
     throw new Error('المساعد الذكي معطّل حالياً من قِبل إدارة المنصة.');
+  }
+
+  if (!params.image?.base64) {
+    const instantUserReply = await tryAnswerInstantUserQuery(params);
+    if (instantUserReply) {
+      return { ...instantUserReply, recitation: null };
+    }
   }
 
   if (!params.image?.base64) {
@@ -1896,15 +2049,27 @@ export async function askQuranAssistant(params: {
         .filter(Boolean)
         .join('\n');
 
-  const candidateModels = params.image?.base64
-    ? (['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const)
-    : (['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const);
+  const normPrompt = normalizeArabicCommand(params.prompt);
+  const looksLikePlatformAdminCmd =
+    canExecuteSheikhCommands &&
+    /(?:^|\s)(?:طالب|طلاب|معلم|معلمون|معلمين|حلقه|حلقات|نقطه|نقاط|غياب|حضور|تاخير|عذر|ماضي|لوح|تسميع|ورد|اوراد|اعداد|اعدادات|منصه|عطله|اجازه|اشعار|جائزه|جوائز|هديه|هدايا|مكافاه|مكافات|بيانات|تقرير|تقارير|ملخص|احصائيات|اضف|سجل|احذف|عدل|غير|اقفل|افتح|ارصد|قيم|امسح|اعط|اخصم|خصم|كافئ|تفاصيل|حاله)(?:\s|$)/.test(
+      normPrompt
+    );
+  const looksLikeRecitation =
+    /(?:اقرا|قراءه|تلاوه|اتل|شغل|تشغيل|اسمع|اسمعني|سمعني|سمعنا|بصوت|سوره|ايه\s+الكرسي|ايات)/.test(
+      normPrompt
+    );
+
+  const candidateModels =
+    !looksLikePlatformAdminCmd && !params.image?.base64
+      ? (['gemini-3.5-flash-lite', 'gemini-4-hydrogen'] as const)
+      : (['gemini-4-hydrogen', 'gemini-3.5-flash-lite'] as const);
   const startedAt = Date.now();
   let lastErr: unknown = null;
 
   for (let idx = 0; idx < candidateModels.length; idx++) {
     const modelName = candidateModels[idx];
-    if (idx > 0 && Date.now() - startedAt > 7_500) {
+    if (idx > 0 && Date.now() - startedAt > 24_000) {
       break;
     }
     const contents = buildAlternatingContents(params.history, params.prompt, params.image);
@@ -1913,9 +2078,11 @@ export async function askQuranAssistant(params: {
 
     try {
       let reply = '';
-      const tools = canExecuteSheikhCommands
+      const activeTools = looksLikePlatformAdminCmd
         ? [{ functionDeclarations: SHEIKH_TOOL_DECLARATIONS }]
-        : [{ functionDeclarations: [PLAY_QURAN_RECITATION_TOOL] }];
+        : looksLikeRecitation
+        ? [{ functionDeclarations: [PLAY_QURAN_RECITATION_TOOL] }]
+        : undefined;
 
       for (let step = 0; step < 3; step++) {
         const response = await ai.models.generateContent({
@@ -1923,10 +2090,10 @@ export async function askQuranAssistant(params: {
           contents,
           config: {
             systemInstruction: permissionRules,
-            ...(modelName === 'gemini-4-hydrogen'
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : {}),
-            tools,
+            thinkingConfig: {
+              thinkingLevel: modelName === 'gemini-3.5-flash-lite' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+            },
+            ...(activeTools ? { tools: activeTools } : {}),
           },
         });
 
@@ -2056,15 +2223,30 @@ export async function askQuranAssistant(params: {
           continue;
         }
 
-        reply = response.text?.trim() || (actionsExecuted.length > 0 ? '' : 'تم استلام رسالتك بنجاح.');
+        reply = response.text?.trim() || '';
+        if (!reply && actionsExecuted.length === 0 && activeTools) {
+          // Recover cleanly if a tool-enabled call returned empty text or malformed call
+          const fallbackResp = await ai.models.generateContent({
+            model: modelName,
+            contents,
+            config: {
+              systemInstruction: permissionRules,
+              thinkingConfig: {
+                thinkingLevel: modelName === 'gemini-3.5-flash-lite' ? ThinkingLevel.MINIMAL : ThinkingLevel.LOW,
+              },
+            },
+          });
+          reply = fallbackResp.text?.trim() || '';
+        }
         break;
       }
 
       if (!reply) {
-        reply =
-          actionsExecuted.length > 0
-            ? `تم تنفيذ الإجراءات التالية بأمركم: ${actionsExecuted.map((a) => a.summary).join('، ')}.`
-            : 'لم يتم استلام نص من المساعد الذكي.';
+        if (actionsExecuted.length > 0) {
+          reply = `تم تنفيذ الإجراءات التالية بأمركم: ${actionsExecuted.map((a) => a.summary).join('، ')}.`;
+        } else {
+          throw new Error('لم يتم استلام رد نصي من النموذج، جاري المحاولة بالنموذج البديل.');
+        }
       }
 
       void logAudit({

@@ -133,13 +133,13 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
     return (
       <div
         key={entry.id}
-        className={`rounded-3xl border p-5 transition ${palette.ring} ${palette.orderClass} ${
+        className={`el-card-hover animate-fade-slide-up rounded-[26px] border p-5 transition ${palette.ring} ${palette.orderClass} ${
           isCurrentUser ? 'ring-2 ring-[#00A8E8]/50' : ''
         }`}
       >
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <div className={`flex h-10 w-10 items-center justify-center rounded-2xl ${palette.medalBg}`}>
+            <div className={`flex h-10 w-10 items-center justify-center rounded-2xl ${palette.medalBg} ${isFirst ? 'animate-float-slow' : ''}`}>
               {palette.icon}
             </div>
             <div>
@@ -213,12 +213,12 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
   }
 
   return (
-    <div className="space-y-5">
+    <div className="animate-fade-slide-up space-y-5">
       {/* Header & Summary Strip */}
-      <div className="rounded-3xl border border-slate-100 bg-white p-5 sm:p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
+      <div className="el-card-hover rounded-[26px] border border-slate-100 border-r-4 border-r-[#00A8E8] bg-white p-5 sm:p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)]">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3.5">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 text-amber-600 shrink-0">
+            <div className="animate-float-slow flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-50 text-amber-600 shrink-0 shadow-xs">
               <Trophy className="h-6 w-6" />
             </div>
             <div>
@@ -247,7 +247,7 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
             type="button"
             disabled={refreshing}
             onClick={() => loadLeaderboard(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+            className="el-btn-press inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
           >
             <RefreshCw className={`h-3.5 w-3.5 text-[#00A8E8] ${refreshing ? 'animate-spin' : ''}`} />
             تحديث الترتيب
@@ -299,7 +299,7 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
       )}
 
       {/* Search, Filter Bar & Full Ranked Leaderboard Table */}
-      <div className="rounded-3xl border border-slate-100 bg-white p-5 sm:p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] space-y-4">
+      <div className="el-card-hover rounded-[26px] border border-slate-100 bg-white p-5 sm:p-6 shadow-[0_8px_30px_-10px_rgba(15,23,42,0.05)] space-y-4">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="relative flex-1 max-w-md">
             <Search className="pointer-events-none absolute right-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
@@ -340,9 +340,9 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
                   key={opt.id}
                   type="button"
                   onClick={() => setKhatemFilter(opt.id)}
-                  className={`rounded-lg px-2.5 py-1.5 text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                  className={`el-btn-press rounded-lg px-2.5 py-1.5 text-xs font-bold transition whitespace-nowrap cursor-pointer ${
                     khatemFilter === opt.id
-                      ? 'bg-white text-slate-900 shadow-xs'
+                      ? 'bg-gradient-to-l from-[#00A8E8] to-[#0086BA] text-white shadow-xs'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -356,9 +356,9 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
               <button
                 type="button"
                 onClick={() => setStatusFilter('all')}
-                className={`rounded-lg px-2.5 py-1.5 text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                className={`el-btn-press rounded-lg px-2.5 py-1.5 text-xs font-bold transition whitespace-nowrap cursor-pointer ${
                   statusFilter === 'all'
-                    ? 'bg-white text-slate-900 shadow-xs'
+                    ? 'bg-gradient-to-l from-[#00A8E8] to-[#0086BA] text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -367,9 +367,9 @@ export const LeaderboardPanel: React.FC<LeaderboardPanelProps> = ({
               <button
                 type="button"
                 onClick={() => setStatusFilter('active')}
-                className={`rounded-lg px-2.5 py-1.5 text-xs font-bold transition whitespace-nowrap cursor-pointer ${
+                className={`el-btn-press rounded-lg px-2.5 py-1.5 text-xs font-bold transition whitespace-nowrap cursor-pointer ${
                   statusFilter === 'active'
-                    ? 'bg-white text-slate-900 shadow-xs'
+                    ? 'bg-gradient-to-l from-[#00A8E8] to-[#0086BA] text-white shadow-xs'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >

@@ -1202,7 +1202,7 @@ export const AIVoiceAssistant: React.FC<AIVoiceAssistantProps> = ({
                     )}
 
                     {rec.tracks.length > 1 && (
-                      <div className="flex flex-wrap gap-1 pt-0.5">
+                      <div className="max-h-36 overflow-y-auto flex flex-wrap gap-1 pt-0.5 pr-0.5">
                         {rec.tracks.map((tr, idx) => {
                           const isCurrent = idx === currentIdx && isMsgActive;
                           return (

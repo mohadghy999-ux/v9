@@ -570,14 +570,14 @@ export async function buildQuranRecitation(params: {
   if (!Number.isFinite(start) || start < 1) start = 1;
   if (start > surah.ayahCount) start = surah.ayahCount;
 
-  let end = params.toAyah !== undefined ? Math.trunc(Number(params.toAyah)) : start;
-  if (!Number.isFinite(end) || end < start) end = start;
+  let end =
+    params.toAyah !== undefined && Number.isFinite(Number(params.toAyah)) && Number(params.toAyah) > 0
+      ? Math.trunc(Number(params.toAyah))
+      : start === 1
+      ? surah.ayahCount
+      : start;
+  if (end < start) end = start;
   if (end > surah.ayahCount) end = surah.ayahCount;
-
-  // Keep playlist concise per turn (up to 30 consecutive ayahs) for smooth loading
-  if (end - start + 1 > 30) {
-    end = start + 29;
-  }
 
   const rawMode = String(params.pauseMode || '').trim().toLowerCase();
   const pauseMode: RecitationPauseMode =
@@ -778,7 +778,7 @@ export function tryParseDirectRecitationRequest(prompt: string): {
   // Never intercept questions, explanations, tajweed rules, plans, or admin commands
   if (
     /[?؟]/.test(rawNorm) ||
-    /(?:^|\s)(?:ما|ماذا|ماهو|ماهي|هل|كيف|لماذا|ليه|كم|متي|اين|تفسير|فسر|شرح|اشرح|فضل|فضائل|معني|معاني|سبب|اسباب|قصه|قصص|تجويد|حكم|احكام|خطه|مراجعه|متشابهات|معلم|المعلمين|نقاط|حضور|غياب|ماضي|لوح|اضف|سجل|احذف|عدل|غير|اعتمد|اعدادات|تقييم|اعرض|ملخص)(?:\s|$)/.test(
+    /(?:^|\s)(?:ما|ماذا|ماهو|ماهي|ايه\s+هو|ايه\s+هي|هل|كيف|لماذا|ليه|كم|متي|اين|تفسير|فسر|شرح|اشرح|فضل|فضائل|معني|معاني|سبب|اسباب|نزول|نزل|مكيه|مدنيه|عدد|ترتيب|معلومات|نبذه|فوائد|دروس|عبر|تلخيص|لخص|اختصر|حدثني|احكي|تحدث|تكلم|اعراب|بلاغه|قصه|قصص|تجويد|حكم|احكام|خطه|مراجعه|متشابهات|معلم|المعلمين|نقاط|حضور|غياب|ماضي|لوح|اضف|سجل|احذف|عدل|غير|اعتمد|اعدادات|تقييم|اعرض|ملخص)(?:\s|$)/.test(
       rawNorm
     )
   ) {
@@ -840,6 +840,9 @@ export function tryParseDirectRecitationRequest(prompt: string): {
   }
 
   if (!matchedSurah) return null;
+  if (!hasReciteVerb && norm.split(' ').length > 5 && !reciterQuery) {
+    return null;
+  }
 
   // Strip reciter portion before parsing ayah numbers so numbers never collide
   const beforeReciter = biSawtMatch ? norm.slice(0, biSawtMatch.index).trim() : norm;
@@ -849,7 +852,7 @@ export function tryParseDirectRecitationRequest(prompt: string): {
   const singleMatch = /(?:ايه|الايه|رقم)\s*(\d{1,3})/.exec(beforeReciter);
 
   let fromAyah = 1;
-  let toAyah: number | undefined = Math.min(matchedSurah.ayahCount, 30);
+  let toAyah: number | undefined = matchedSurah.ayahCount;
 
   if (rangeMatch) {
     fromAyah = Number(rangeMatch[1]);
